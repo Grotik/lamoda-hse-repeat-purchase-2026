@@ -1,0 +1,2 @@
+timestamp,run_id,model,feature_blocks,n_features,mean_monthly_ap20,jan_ap20,feb_ap20,mar_ap20,temporal_mar_ap20,ap20_pooled,p20_pooled,roc_auc,pr_auc,logloss,top20_tie_ratio,notes
+2026-11-25T16:14:32,baseline_lgb_v1,lightgbm,"rfm,temporal,catalog",111,0.720702,0.732852,0.714114,0.715139,0.711895,0.721538,0.807267,0.846484,0.756365,0.451246,0.0,initial lightgbm baseline on rfm+temporal+catalog

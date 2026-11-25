@@ -1,0 +1,32 @@
+{
+  "train_rows": 75000,
+  "test_rows": 25000,
+  "orders_rows": 1213206,
+  "products_rows": 564710,
+  "train_test_customer_overlap": 0,
+  "positive_rate": 0.3401866666666667,
+  "temporal_audit": {
+    "rows_before_filter": 1213206,
+    "rows_dropped_future_leak": 0,
+    "rows_dropped_too_old": 0,
+    "rows_kept": 1213206,
+    "customers_in_targets": 100000,
+    "customers_with_valid_orders": 100000,
+    "min_days_before_scoring": 14,
+    "max_days_before_scoring": 745
+  },
+  "missing_order_customers": {
+    "train": 0,
+    "test": 0
+  },
+  "discount_range": [
+    0.0,
+    81.0
+  ],
+  "loyalty_range": [
+    0.0,
+    56.0
+  ],
+  "paid_price_min": 0.0,
+  "paid_price_max": 1866.402
+}
