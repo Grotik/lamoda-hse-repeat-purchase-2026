@@ -295,6 +295,152 @@ class TestPricingCategory(unittest.TestCase):
         self.assertTrue(np.isnan(result.loc[30, "mean_full_price"]))
 
 
+class TestCohortNorm(unittest.TestCase):
+    def test_rfm_ranks_are_isolated_by_scoring_date(self) -> None:
+        targets = pd.DataFrame(
+            {
+                "customer_id": [5, 2, 4, 1, 3],
+                "scoring_date": ["2022-02-01", "2022-01-01", "2022-02-01", "2022-01-01", "2022-01-01"],
+            }
+        )
+        orders = pd.DataFrame(
+            [
+                (1, 10, "2021-12-18", 100.0),
+                (1, 11, "2021-11-14", 60.0),
+                (2, 20, "2021-12-08", 30.0),
+                (3, 30, "2021-12-08", 90.0),
+                (4, 40, "2022-01-08", 20.0),
+                (5, 50, "2022-01-17", 80.0),
+            ],
+            columns=["customer_id", "order_id", "order_date", "paid_price"],
+        ).assign(product_id=100, discount_percent=20.0, loyalty_percent=5.0)
+        products = pd.DataFrame({"product_id": [100]})
+        result, _ = build_feature_matrix(targets, orders, products, block_names=["cohort_norm"])
+        rfm, _ = build_feature_matrix(targets, orders, products, block_names=["rfm"])
+        source_columns = [
+            "recency_days", "orders_30d", "orders_90d", "orders_365d", "spend_30d", "spend_365d",
+            "decay_orders_hl30", "decay_orders_hl90", "decay_orders_hl180",
+            "mean_item_price", "mean_discount", "mean_loyalty",
+        ]
+        expected = rfm[source_columns].groupby(targets["scoring_date"]).rank(pct=True)
+        expected = expected.add_prefix("cohort_rank_").astype(np.float32)
+        self.assertEqual(result.shape, (5, 12))
+        pd.testing.assert_frame_equal(result[expected.columns], expected, check_exact=True)
+
+        changed_orders = orders.copy()
+        changed_orders.loc[changed_orders["customer_id"] == 4, ["order_date", "paid_price"]] = (
+            "2022-01-18", 4000.0
+        )
+        changed, _ = build_feature_matrix(targets, changed_orders, products, block_names=["cohort_norm"])
+        january = targets["scoring_date"].eq("2022-01-01")
+        pd.testing.assert_frame_equal(result.loc[january], changed.loc[january], check_exact=True)
+        self.assertNotEqual(result.loc[2, "cohort_rank_recency_days"], changed.loc[2, "cohort_rank_recency_days"])
+        self.assertNotEqual(result.loc[2, "cohort_rank_mean_item_price"], changed.loc[2, "cohort_rank_mean_item_price"])
+
+
+class TestCatalogDeep(unittest.TestCase):
+    def setUp(self) -> None:
+        self.targets = pd.DataFrame(
+            {
+                "customer_id": [4, 2, 1, 3, 5],
+                "scoring_date": ["2022-05-01", "2022-04-01", "2022-04-01", "2022-04-01", "2022-05-01"],
+            }
+        )
+        self.products = pd.DataFrame(
+            {
+                "product_id": [100, 101, 102, 103, 104],
+                "brand": ["BRAND_SHARED", "BRAND_NEW", "BRAND_Z", "BRAND_Y", "BRAND_OTHER"],
+                "category2": ["TOPS", "SHOES", "HATS", "HATS", "OTHER"],
+                "category": ["CLOTHES", "FOOTWEAR", "ACCESSORIES", "ACCESSORIES", "CLOTHES"],
+                "gender_product": ["WOMEN", "MEN", "WOMEN", "MEN", "MEN"],
+            }
+        )
+        self.orders = pd.DataFrame(
+            [
+                (1, 10, "2021-12-18", 100),  # Exactly 90 days before cutoff, repeats after 21 days.
+                (1, 11, "2022-01-08", 101),  # Follow-up within 90 days of cutoff, ineligible as a label.
+                (1, 12, "2022-03-10", 102),
+                (1, 12, "2022-03-10", 103),
+                (2, 20, "2021-12-17", 104),  # Eligible without a follow-up.
+                (3, 30, "2021-12-01", 104),  # Eligible with a follow-up after 104 days.
+                (3, 31, "2022-03-15", 104),
+                (4, 40, "2022-01-01", 100),
+                (5, 50, "2022-01-10", 104),
+            ],
+            columns=["customer_id", "order_id", "order_date", "product_id"],
+        ).assign(paid_price=10.0, discount_percent=0.0, loyalty_percent=0.0)
+
+    def test_catalog_history_and_popularity_are_cohort_local(self) -> None:
+        blocks = ["catalog_deep"]
+        result, _ = build_feature_matrix(self.targets, self.orders, self.products, block_names=blocks)
+        additions = pd.DataFrame(
+            [(4, 41, "2022-03-01", 100), (5, 51, "2022-04-10", 100)],
+            columns=["customer_id", "order_id", "order_date", "product_id"],
+        ).assign(paid_price=10.0, discount_percent=0.0, loyalty_percent=0.0)
+        changed_orders = pd.concat([self.orders, additions], ignore_index=True)
+        changed, _ = build_feature_matrix(self.targets, changed_orders, self.products, block_names=blocks)
+        april = self.targets["scoring_date"].eq("2022-04-01")
+        aggregate_columns = result.filter(regex=r"^(cat2_hist_|brand_hist_|brand_pop_|brand_momentum_|cat2_pop_)").columns
+        pd.testing.assert_frame_equal(
+            result.loc[april, aggregate_columns], changed.loc[april, aggregate_columns], check_exact=True
+        )
+        self.assertNotEqual(result.loc[0, "cat2_hist_rep90_mean"], changed.loc[0, "cat2_hist_rep90_mean"])
+        self.assertNotEqual(result.loc[0, "brand_pop_log_mean"], changed.loc[0, "brand_pop_log_mean"])
+
+    def test_catalog_labels_require_complete_windows_and_exclude_post_cutoff_orders(self) -> None:
+        blocks = ["catalog_deep"]
+        expected, _ = build_feature_matrix(self.targets, self.orders, self.products, block_names=blocks)
+        post_cutoff = self.orders.loc[self.orders["order_id"].eq(20)].assign(
+            order_id=21, order_date="2022-03-19", product_id=100
+        )
+        orders = pd.concat([self.orders, post_cutoff], ignore_index=True)
+        result, meta = build_feature_matrix(self.targets, orders, self.products, block_names=blocks)
+        self.assertEqual(meta["audit"]["rows_dropped_future_leak"], 1)
+        pd.testing.assert_frame_equal(result, expected, check_exact=True)
+        self.assertEqual(result.shape, (5, 19))
+        empty, _ = build_feature_matrix(self.targets, orders.iloc[:0], self.products, block_names=blocks)
+        pd.testing.assert_index_equal(empty.columns, result.columns)
+        pd.testing.assert_index_equal(
+            empty.select_dtypes("category").columns, result.select_dtypes("category").columns
+        )
+        self.assertTrue(empty.isna().all().all())
+
+        values = result.set_axis(self.targets["customer_id"])
+        p0, g0 = 1 / 3, (21 + 104) / 2
+        cat2_rate = (1 + 30 * p0) / 31
+        brand_rate = (1 + 50 * p0) / 51
+        cat2_gap = (21 + 30 * g0) / 31
+        brand_gap = (21 + 50 * g0) / 51
+        expected_values = {
+            "cat2_hist_rep90_mean": (cat2_rate + 3 * p0) / 4,
+            "cat2_hist_rep90_max": cat2_rate,
+            "cat2_hist_rep90_last_order": p0,
+            "cat2_hist_next_gap_mean": (cat2_gap + 3 * g0) / 4,
+            "brand_hist_rep90_mean": (brand_rate + 3 * p0) / 4,
+            "brand_hist_rep90_last_order": p0,
+            "brand_hist_next_gap_mean": (brand_gap + 3 * g0) / 4,
+            "brand_pop_log_last_order": np.log1p(1),
+            "brand_momentum_60d_mean": 0.5,
+            "brand_momentum_60d_last_order": 1.0,
+        }
+        for column, value in expected_values.items():
+            with self.subTest(feature=column):
+                self.assertAlmostEqual(float(values.loc[1, column]), value, delta=2e-6)
+        self.assertAlmostEqual(float(values.loc[2, "brand_pop_log_mean"]), np.log1p(2))
+
+        categories = {
+            "top1_brand": "BRAND_NEW",
+            "last_brand": "BRAND_Y",
+            "top1_category2": "HATS",
+            "last_category2": "HATS",
+            "last_category": "ACCESSORIES",
+            "last_gender_product": "MEN",
+        }
+        for column, value in categories.items():
+            self.assertIsInstance(values[column].dtype, pd.CategoricalDtype)
+            self.assertEqual(values.loc[1, column], value)
+
+
 class TestEndToEndSmoke(unittest.TestCase):
     def test_synthetic_pipeline_end_to_end(self) -> None:
         rng = np.random.default_rng(42)

@@ -13,6 +13,8 @@ from src.config import CACHE_DIR, DATE_COL, ID_COL, LAG_DAYS, TARGET_COL
 from src.data import prepare_customer_orders
 from src.features.base import FeatureBlock, FeatureContext, build_order_baskets
 from src.features.catalog import CatalogAffinityFeatureBlock
+from src.features.catalog_deep import CatalogDeepFeatureBlock
+from src.features.cohort_norm import CohortNormFeatureBlock
 from src.features.pricing_category import PricingCategoryFeatureBlock
 from src.features.rfm import RFMFeatureBlock
 from src.features.sessions_rhythm import SessionsCoreFeatureBlock, SessionsRhythmFeatureBlock
@@ -26,6 +28,8 @@ FEATURE_REGISTRY: dict[str, FeatureBlock] = {
     "sessions_rhythm": SessionsRhythmFeatureBlock(),
     "sessions_core": SessionsCoreFeatureBlock(),
     "pricing_category": PricingCategoryFeatureBlock(),
+    "cohort_norm": CohortNormFeatureBlock(),
+    "catalog_deep": CatalogDeepFeatureBlock(),
 }
 
 FORBIDDEN_FEATURE_COLS = {ID_COL, DATE_COL, TARGET_COL, "cutoff_date", "order_date"}

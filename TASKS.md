@@ -12,81 +12,83 @@ Shared task queue for coordinating work on **Lamoda HSE Repeat Purchase 2026**.
 ---
 
 ## Architect Insights & Current Best Benchmarks
-- **HUGE FINDING from T05 (`pricing_category`)**:
-  - `fe_lgb_pricing_cat_v1` **strictly improved `ROC-AUC` and `logloss` on ALL THREE MONTHS (Jan, Feb, AND Mar!)**:
-    - Overall `PR-AUC`: `0.756679 -> 0.757120` (**`+0.000441`**)
-    - Overall `ROC-AUC`: `0.846601 -> 0.847012` (**`+0.000411`**)
-    - Overall `logloss`: `0.450985 -> 0.450509` (**`-0.000476`**)
-  - Single-seed `AP@20%` on 25,000 rows has ~`±0.002` top-rank jitter (which masked `pricing_category`'s true gain on March).
-  - **Action taken**: Added `--seeds 42,1024,2026` multi-seed bagging to `src/experiment.py` and `scripts/run_experiment.py`! All feature A/B tests from `T06` onward MUST use `--seeds 42,1024,2026` and track `mean_monthly_ap20` + `temporal_mar_ap20` + `pr_auc` + `logloss` together.
-  - **`pricing_category` is ACCEPTED** into our core feature stack (`rfm,temporal,catalog,pricing_category`).
-- **Current Best OOF Ensemble** (5 saved single-seed runs: `lgb_v2 + pricing_cat + sessions + cat + xgb` logit blend):
-  - **`mean_monthly_ap20 = 0.722446`** (`PR-AUC = 0.758154`, `logloss = 0.450087`).
+- **Best Single Model**: `fe_lgb_ms3_cohort_norm_v1` — **`mean_monthly_ap20 = 0.721818`**, `ap20_pooled = 0.722649`, `p20_pooled = 0.807533` (and cut `TEST - OOF` mean shift nearly in half: `+0.00565 -> +0.00315`!).
+- **Best Calibrated Single Model**: `lgb_ms3_pricing_v1` — `mean_monthly_ap20 = 0.721563`, **`PR-AUC = 0.758135`**, **`ROC-AUC = 0.847418`**, **`logloss = 0.449951`**.
+- **Current Best Validated Ensemble (`submissions/blend_v1_07231.csv`)**: 5-model diverse logit blend (`lgb_ms3_pricing_v1` 0.30 + `fe_lgb_ms3_cohort_norm_v1` 0.25 + `fe_lgb_sessions_v1` 0.15 + `fe_cat_ms3_catalog_deep_v1` 0.15 + `baseline_xgb_v1` 0.15):
+  - **`mean_monthly_ap20 = 0.723082`** (**`+0.002380`** over baseline!), `PR-AUC = 0.758471`, `logloss = 0.449821`.
+- **CRITICAL DIAGNOSIS from T07 (`catalog_deep`)**:
+  - LightGBM crashed (`0.72156 -> 0.69300`) **ONLY because of raw 4,505-cardinality `last_brand`/`top1_brand` native categoricals** (LightGBM Fisher splits memorized brands with default `cat_smooth=10`).
+  - Architect verified on **numeric-only `catalog_deep` (13 numeric cols, dropping the 6 categoricals)** with 1-seed LightGBM: `AUC` improved (`0.847012 -> 0.847087`), `logloss` improved (`0.450509 -> 0.450461`), and **`temporal_mar_ap20` jumped `+0.002216` (`0.708596 -> 0.710812`)**!
+  - Meanwhile CatBoost (Ordered Target Statistics) gained `+0.000591 PR-AUC` and `-0.000144 logloss` WITH the categoricals.
+  - **Rule**: Use `catalog_deep_num` (13 numeric cols) for LightGBM/XGBoost, and keep `catalog_deep` (with native categoricals) exclusively for CatBoost!
 
 ---
 
 ## Active Queue
 
-### [T06] Multi-Seed Anchor + Feature Block `cohort_norm` (Anti-March-Shock Stabilization)
+### [T08] `catalog_deep_num` + Leakage-Safe In-Fold TF-IDF/SVD & Smoothed Target Encoding
 - **Status**: `TODO`
 - **Owner**: Codex
-- **Depends on**: `T05` (`DONE`)
+- **Depends on**: `T07` (`DONE`)
 - **Hypothesis**:
-  1. Multi-seed LightGBM (`--seeds 42,1024,2026`) on `rfm,temporal,catalog,pricing_category` will convert `pricing_category`'s huge `PR-AUC`/`logloss` gain into a clean, stable `mean_monthly_ap20` & `temporal_mar_ap20` jump.
-  2. Adding `cohort_norm` (12 strictly within-`scoring_date` rank-percentiles) will protect against the March 2022 panic-buying/price/discount shock on `2022-04-01` and improve `temporal_mar_ap20`.
+  1. Registering `catalog_deep_num` (13 numeric columns from `CatalogDeepFeatureBlock`, without the 6 high-cardinality categoricals) will capture `brand`/`category2` repeat-propensity & momentum cleanly inside LightGBM and XGBoost.
+  2. Adding **strictly in-fold** customer × (`brand`, `category2`) TF-IDF + TruncatedSVD embeddings (`16` dims `category2` + `16` dims `brand`) and **in-fold out-of-fold smoothed Target Encoding** (for `top1_brand`, `last_brand`, `top1_category2`, `last_category2`) will inject rich catalog identity into LightGBM/XGBoost WITHOUT native-categorical brand memorization!
 - **Instructions**:
-  1. First run the 3-seed anchor on our accepted feature stack (also `--submit` to save a strong updated candidate submission):
-     ```powershell
-     .\.venv\Scripts\python.exe scripts/run_experiment.py --name lgb_ms3_pricing_v1 --model lightgbm --features rfm,temporal,catalog,pricing_category --seeds 42,1024,2026 --use-cache --submit --notes "3-seed lgb anchor on rfm+temporal+catalog+pricing_category"
-     ```
-  2. Create `src/features/cohort_norm.py` implementing `CohortNormFeatureBlock` (`name = "cohort_norm"`) and register it in `src/features/registry.py`.
-  3. Keep it **lean (12 rank-percentile columns only)**: compute directly from `ctx.baskets`/`ctx.orders` and apply `.groupby(DATE_COL)[col].rank(pct=True)` strictly within each `scoring_date` (zero cross-cohort leakage!) for:
-     - `recency_days`, `orders_30d`, `orders_90d`, `orders_365d`, `spend_30d`, `spend_365d`, `decay_orders_hl30`, `decay_orders_hl90`, `decay_orders_hl180`, `mean_item_price`, `mean_discount`, `mean_loyalty`.
-  4. Add unit test in `tests/test_pipeline.py` verifying cohort isolation (perturbing values in cohort B leaves cohort A rank-percentiles bit-for-bit identical!).
-  5. Run unit tests (`.\.venv\Scripts\python.exe -m unittest discover -s tests -v`), then run 3-seed A/B experiment:
-     ```powershell
-     .\.venv\Scripts\python.exe scripts/run_experiment.py --name fe_lgb_ms3_cohort_norm_v1 --model lightgbm --features rfm,temporal,catalog,pricing_category,cohort_norm --seeds 42,1024,2026 --use-cache --notes "add 12-col within-cohort rank-percentile block"
-     ```
-  6. Also report OOF vs TEST prediction mean/std/q80 for both runs in Result below, and set Status to `READY_FOR_REVIEW`.
-- **Acceptance**: Zero cross-cohort leakage, tests pass, clear 3-seed A/B comparison across `mean_monthly_ap20`, `temporal_mar_ap20`, `pr_auc`, and `logloss`.
+  1. **Add `catalog_deep_num` block**:
+     - In `src/features/catalog_deep.py`, add `CatalogDeepNumericFeatureBlock(CatalogDeepFeatureBlock)` (`name = "catalog_deep_num"`) returning ONLY the 13 numeric columns (excluding `top1_*` and `last_*` categoricals). Register `"catalog_deep_num"` in `FEATURE_REGISTRY`.
+  2. **Add clean, leakage-safe in-fold feature module `src/features/infold.py`**:
+     - Implement an optional `fold_feature_builder` / `InFoldCatalogTransformer` that fits strictly on `(tr_idx)` and transforms `(tr_idx, va_idx, test)` inside EACH CV fold AND inside the March temporal holdout in `src/experiment.py`:
+       - **A. In-Fold Smoothed Target Encoding** (4 columns: `te_top1_brand`, `te_last_brand`, `te_top1_category2`, `te_last_category2`):
+         - On `tr_idx`: compute out-of-fold smoothed TE using an **inner 5-fold StratifiedKFold** (smoothing `m=50.0` for brand, `m=30.0` for category2) so training rows NEVER see their own target!
+         - On `va_idx` and `test`: map full `tr_idx` smoothed TE lookup (unseen values -> `tr_idx` global prior).
+       - **B. Customer × `category2` & Customer × `brand` TF-IDF + TruncatedSVD** (`12` dims for `category2`, `16` dims for `brand`, `random_state=42`):
+         - Build customer token documents from pre-cutoff `ctx.orders` (strictly `order_date <= cutoff_date`, one token per item; optionally weight recent items or use standard `sublinear_tf=True, min_df=5`).
+         - Fit `TfidfVectorizer` + `TruncatedSVD` **strictly on `tr_idx` customers** inside each fold (and inside temporal holdout on Jan+Feb customers!) and `.transform()` `va_idx` and `test` customers — guarantees identical SVD basis between train/val/test AND zero validation/test leakage!
+     - Wire an optional CLI flag `--infold-catalog` into `scripts/run_experiment.py` and `src/experiment.py` (default `False` so all existing commands stay 100% backward compatible!).
+  3. **Unit tests in `tests/test_pipeline.py`**:
+     - Verify `catalog_deep_num` has exactly 13 numeric columns and 0 categorical columns.
+     - Verify `InFoldCatalogTransformer` has zero target leakage (changing validation targets does NOT change validation/test TE features; SVD outputs finite aligned columns of exact expected shape).
+  4. **Run 3-seed A/B experiments** (`--seeds 42,1024,2026 --use-cache`):
+     - Step A (`catalog_deep_num` alone):
+       ```powershell
+       .\.venv\Scripts\python.exe scripts/run_experiment.py --name fe_lgb_ms3_catnum_v1 --model lightgbm --features rfm,temporal,catalog,pricing_category,catalog_deep_num --seeds 42,1024,2026 --use-cache --notes "add 13-col numeric catalog_deep_num"
+       ```
+     - Step B (`catalog_deep_num` + `--infold-catalog` TF-IDF/SVD + OOF TE):
+       ```powershell
+       .\.venv\Scripts\python.exe scripts/run_experiment.py --name fe_lgb_ms3_infold_v1 --model lightgbm --features rfm,temporal,catalog,pricing_category,catalog_deep_num --infold-catalog --seeds 42,1024,2026 --use-cache --notes "add in-fold SVD (cat2+brand) and OOF smoothed TE"
+       ```
+     - Step C (also check adding `cohort_norm` if Step B beats `lgb_ms3_pricing_v1`!):
+       ```powershell
+       .\.venv\Scripts\python.exe scripts/run_experiment.py --name fe_lgb_ms3_full_v1 --model lightgbm --features rfm,temporal,catalog,pricing_category,cohort_norm,catalog_deep_num --infold-catalog --seeds 42,1024,2026 --use-cache --notes "full winning feature stack + in-fold SVD/TE"
+       ```
+  5. Record exact metrics, deltas vs `lgb_ms3_pricing_v1` (`0.721563` CV / `0.710763` temporal_mar / `0.758135` PR-AUC / `0.449951` logloss), and top new features in Result below; set Status to `READY_FOR_REVIEW`.
+- **Acceptance**: All tests pass, zero leakage in SVD/TE, clear A/B table across all 4 metrics (`mean_monthly_ap20`, `temporal_mar_ap20`, `pr_auc`, `logloss`).
 - **Result**:
   - _Fill in after running_
 
 ---
 
-### [T07] Feature Block `catalog_deep` — Historical Pre-Cutoff Brand/Category2 Repeat Propensity + Native Categoricals
+### [T09] AP@20%-Focused Learning-to-Rank (`lambdarank`) + Tuned Regularized LightGBM & XGBoost Diversity
 - **Status**: `TODO`
 - **Owner**: Codex
-- **Depends on**: `T06`
-- **Hypothesis**: Right now the model has ZERO knowledge of *which* `brand` (4,505 values) or *which* `category2` (103 values) each customer buys. Computing **strictly pre-cutoff** historical 90-day repeat propensity and median next-order gap per `(scoring_date, category2)` and `(scoring_date, brand)`, plus cohort-local popularity/momentum and native categorical columns (`top1`/`last` brand & category2), unlocks the single biggest unused table signal — especially for both LightGBM and CatBoost!
+- **Depends on**: `T08`
+- **Hypothesis**:
+  1. Every model so far optimizes global `binary_logloss` across all 100% of customers, whereas competition scoring depends strictly on the **top 20%**. A `LightGBMRankModel` (`lambdarank` with cohort-pure mini-queries of `500` customers and `lambdarank_truncation_level=100` = exact top 20%!) optimizes top-20% ranking directly and adds high diversity to `logloss` ensembles.
+  2. Tuning LightGBM regularization (`colsample_bytree=0.5`, `min_child_samples=100`, `learning_rate=0.02`, `num_leaves=31` + an `extra_trees=True` variant) and running 3-seed XGBoost (`max_depth=5`, `colsample_bytree=0.5`, `min_child_weight=50`, `lr=0.02`) on our winning `T08` feature stack should lift both single-model CV and multi-family ensemble CV well past `0.724+`.
 - **Instructions**:
-  1. Create `src/features/catalog_deep.py` implementing `CatalogDeepFeatureBlock` (`name = "catalog_deep"`) and register it in `src/features/registry.py`.
-  2. **CRITICAL ANTI-LEAKAGE DESIGN** (every statistic computed strictly per `scoring_date` using ONLY `ctx.orders` / `ctx.baskets` of that `scoring_date`, which are already `<= cutoff_date`):
-     - **A. Historical 90-day repeat propensity & next-order gap (100% target-free & future-free)**:
-       - On `ctx.baskets` (sorted by `[customer_id, order_date, order_id]`), compute `next_order_date = groupby(customer_id)["order_date"].shift(-1)` and `next_gap_days = (next_order_date - order_date).dt.days`.
-       - Select ONLY historical baskets with `days_before_cutoff >= 90` (so `(order_date, order_date + 90d]` is 100% strictly `<= cutoff_date` — NEVER crosses into the lag or target window!).
-       - Define `hist_rep90 = next_gap_days.le(90).fillna(False).astype(np.float64)` (1 if customer ordered again within 90 days before cutoff, else 0).
-       - Map `(customer_id, order_id) -> (hist_rep90, next_gap_days)` onto `ctx.orders` rows belonging to those eligible historical baskets (`days_before_cutoff >= 90`).
-       - Within each `scoring_date`, compute global cohort prior `p0 = hist_rep90.mean()` and `g0 = next_gap_days.median()`.
-       - Compute Empirical Bayes smoothed repeat rate per `(scoring_date, category2)` with smoothing `m = 30.0`: `(sum + m * p0) / (count + m)` and smoothed median/mean next gap; similarly per `(scoring_date, brand)` with smoothing `m = 50.0`.
-       - Map these lookup tables back to ALL of each customer's pre-cutoff items (`ctx.orders`) — unseen brands/cat2 get cohort prior `(p0, g0)` — and aggregate per customer:
-         - `cat2_hist_rep90_mean`, `cat2_hist_rep90_max`, `cat2_hist_rep90_last_order`
-         - `brand_hist_rep90_mean`, `brand_hist_rep90_max`, `brand_hist_rep90_last_order`
-         - `cat2_hist_next_gap_mean`, `brand_hist_next_gap_mean`
-     - **B. Cohort-local brand/category2 popularity & recency momentum**:
-       - Per `(scoring_date, brand)`: `log1p(n_unique_customers)` (`brand_pop_log`) and `share_of_brand_items_in_last_60d` (`brand_momentum_60d`, catches rising/exiting brands in Feb–Mar 2022!).
-       - Per `(scoring_date, category2)`: `log1p(n_unique_customers)` (`cat2_pop_log`).
-       - Aggregate per customer: `brand_pop_log_mean`, `brand_pop_log_last_order`, `brand_momentum_60d_mean`, `brand_momentum_60d_last_order`, `cat2_pop_log_mean`.
-     - **C. Native categorical features (6 columns, `category` dtype)**:
-       - `top1_brand`, `last_brand`, `top1_category2`, `last_category2`, `last_category`, `last_gender_product` (use most frequent value per customer with deterministic tie-breaking, and value from customer's last basket; keep as `category` dtype — `LightGBMModel`, `CatBoostModel`, and `XGBoostModel` all support categoricals natively via `_detect_cat_cols`!).
-  3. Add unit tests in `tests/test_pipeline.py` verifying:
-     - Cohort isolation (perturbing orders in cohort B does NOT change `cat2_hist_rep90_*` or `brand_pop_*` in cohort A!).
-     - Cutoff safety (baskets with `days_before_cutoff < 90` are NEVER used as labeled rows when computing `hist_rep90`, and post-cutoff orders are dropped).
-  4. Run unit tests + 3-seed A/B experiments on **both LightGBM AND CatBoost** (since CatBoost shines on native high-cardinality `brand`/`category2`!):
-     - `fe_lgb_ms3_catalog_deep_v1` (on best feature stack from `T06` + `catalog_deep`, `--seeds 42,1024,2026 --use-cache`)
-     - `fe_cat_ms3_catalog_deep_v1` (CatBoost on same stack, `--seeds 42,1024,2026 --use-cache` — or 1 seed if CatBoost 3-seed takes >5 min; note runtime!)
-  5. Record exact metrics, deltas, and top new features in Result below; set Status to `READY_FOR_REVIEW`.
-- **Acceptance**: Zero leakage across cohorts or past `cutoff_date`, unit tests pass, strong CV/PR-AUC/logloss gain on LightGBM and/or CatBoost.
+  1. **Add `LightGBMRankModel` (`name = "lgb_rank"`) in `src/models/gbdt.py`** and register in `src/models/registry.py`:
+     - Pass cohort dates (`scoring_date`) into `fit()` optionally (or keep a clean optional `groups` / `scoring_dates` parameter in `BaseModel.fit` / `run_experiment` with default `None` so all existing models remain backward compatible!).
+     - Inside `LightGBMRankModel.fit`: group training rows strictly within the SAME `scoring_date` (NEVER mix cohorts in one query!), shuffle within each cohort with `self.seed`, and partition into mini-queries of size `~500` (last chunk merged if `< 250`). Do the same for `X_val` (or evaluate per-cohort groups).
+     - Use `lgb.LGBMRanker(objective="lambdarank", metric="ndcg", eval_at=[100], lambdarank_truncation_level=100, learning_rate=0.02, num_leaves=31, min_child_samples=80, subsample=0.8, subsample_freq=1, colsample_bytree=0.5, reg_alpha=2.0, reg_lambda=10.0, n_estimators=2500, random_state=self.seed, n_jobs=-1, verbose=-1)` with `early_stopping(100, first_metric_only=True, verbose=False)`.
+     - In `predict_proba(X)`: convert raw ranking margins to `(0, 1)` via `scipy.special.expit` (or rank-preserving sigmoid after centering by validation/train median) so scores stay finite in `(0, 1)` and work seamlessly with `validate_submission` and `blend.py` (`rank` / `logit` modes)!
+     - Add unit test in `tests/test_pipeline.py` verifying `lgb_rank` trains cleanly on synthetic multi-cohort data, never mixes cohorts in queries, and outputs finite `(0, 1)` scores.
+  2. **Run 3-seed diverse models on the best feature stack from `T08`** (use `--seeds 42,1024,2026 --use-cache`):
+     - `rank_lgb_ms3_v1`: `--model lgb_rank`
+     - `tuned_lgb_ms3_v1`: `--model lightgbm --params '{"learning_rate":0.02,"num_leaves":31,"min_child_samples":100,"colsample_bytree":0.5,"subsample":0.8,"reg_alpha":2.0,"reg_lambda":10.0,"n_estimators":3500}'`
+     - `extratrees_lgb_ms3_v1`: `--model lightgbm --params '{"extra_trees":true,"learning_rate":0.02,"num_leaves":63,"min_child_samples":80,"colsample_bytree":0.5,"subsample":0.8,"reg_alpha":2.0,"reg_lambda":10.0,"n_estimators":3500}'`
+     - `tuned_xgb_ms3_v1`: `--model xgboost --params '{"learning_rate":0.02,"max_depth":5,"min_child_weight":50,"colsample_bytree":0.5,"subsample":0.8,"reg_alpha":2.0,"reg_lambda":10.0,"n_estimators":3500}'`
+  3. Record all metrics and run `scripts/blend.py` (`logit` and `rank`) across the new models + `fe_cat_ms3_catalog_deep_v1`; set Status to `READY_FOR_REVIEW`.
+- **Acceptance**: Unit tests pass, `lgb_rank` groups strictly within cohort, all 4 runs logged in `experiments/log.csv` with OOF/preds saved, ensemble OOF reported.
 - **Result**:
   - _Fill in after running_
 
@@ -94,19 +96,18 @@ Shared task queue for coordinating work on **Lamoda HSE Repeat Purchase 2026**.
 
 ## Completed / Reviewed Archive
 
-### [T01] Setup `.venv` & Run Full EDA + Leakage Audit — `DONE`
-- `.venv` (Python 3.12.6), `1,213,206` order rows, `564,710` products, `0` nulls, `0` future leaks (`min_days=14`, `max_days=745`), `discount_percent` in `[0, 81]`, `loyalty_percent` in `[0, 56]`, `paid_price` in `[0.0, 1866.402]`.
+### [T01]–[T05] Foundation, Baselines & `pricing_category` — `DONE`
+- `baseline_lgb_v1`: `0.720702` CV / `0.711895` temporal_mar / `0.451246` LL.
+- `baseline_cat_v1`: `0.718407` CV; `baseline_xgb_v1`: `0.720215` CV.
+- `fe_lgb_sessions_v1`: `0.719820` CV, **`0.713546` temporal_mar (+0.00165)** — retained for ensemble diversity.
+- `pricing_category` (`T05`, 28 cols): accepted into core stack after improving AUC & logloss on all 3 months.
 
-### [T02] First End-to-End LightGBM Baseline & Validated Submission — `DONE`
-- `baseline_lgb_v1` (`111` cols): `mean_monthly_ap20 = 0.720702`, `temporal_mar_ap20 = 0.711895`, `roc_auc = 0.846484`, `logloss = 0.451246`.
+### [T06] Multi-Seed Anchor & `cohort_norm` — `DONE` (Both Retained)
+- `lgb_ms3_pricing_v1` (3 seeds, `139` cols): **`0.721563` CV**, `0.710763` temp_mar, **`0.758135` PR-AUC**, **`0.847418` AUC**, **`0.449951` logloss**. Validated submission saved (`submissions/lgb_ms3_pricing_v1.csv`).
+- `fe_lgb_ms3_cohort_norm_v1` (3 seeds, `151` cols): **`0.721818` CV (new best single model!)**, `0.722649` pooled AP20, `0.807533` P@20%, cut TEST-OOF mean drift in half (`+0.00565 -> +0.00315`). Cohort isolation verified in unit tests.
 
-### [T03] CatBoost & XGBoost Baseline Anchors + Initial Blend Check — `DONE`
-- `baseline_cat_v1`: `0.718407` / `0.704723`; `baseline_xgb_v1`: `0.720215` / `0.710968`. Equal `logit` blend: `0.721653` (`+0.000951`).
-
-### [T04] & [T04b] `sessions_rhythm` & `sessions_core` — `DONE` (Retained for Ensemble Diversity)
-- `baseline_lgb_v2` (smooth logloss ES): `mean_monthly_ap20 = 0.720813`, `temporal_mar_ap20 = 0.711895`, `pr_auc = 0.756679`, `logloss = 0.450985`.
-- `fe_lgb_sessions_v1` (`167` cols): `0.719820` CV, **`0.713546` temporal_mar (+0.00165)**; `fe_lgb_sessions_core_v1` (`125` cols): `0.720317` CV, `0.712056` temporal_mar. Kept as feature-diverse ensemble member.
-
-### [T05] Feature Block `pricing_category` — `DONE` (ACCEPTED into Core Stack)
-- Clean, strictly cohort-causal implementation (`28` cols, 7/7 tests pass including cohort isolation test).
-- `fe_lgb_pricing_cat_v1` (`139` cols): **`pr_auc = 0.757120 (+0.000441)`**, **`roc_auc = 0.847012 (+0.000411)`**, **`logloss = 0.450509 (-0.000476)`** — strictly improved `ROC-AUC` and `logloss` on ALL 3 months (Jan, Feb, Mar)! Top features: `days_since_last_loyalty_order` (#11), `cat_recency_clothes` (#14), `cat_recency_footwear` (#19), `cat_recency_accessories` (#20). Single-seed Mar `AP@20%` jitter motivated adding `--seeds` multi-seed bagging.
+### [T07] `catalog_deep` — `DONE` (Numeric Retained for GBDT; Categoricals for CatBoost Only)
+- Clean, cohort-local, cutoff-safe implementation (10/10 tests pass).
+- Raw 4,505-brand native categoricals caused severe LightGBM split memorization (`0.693001`), while **numeric-only `catalog_deep` (13 cols)** improved LightGBM AUC (`0.847087`), logloss (`0.450461`), and March holdout (`+0.00222` to `0.710812`).
+- CatBoost (`fe_cat_ms3_catalog_deep_v1`) improved `PR-AUC (+0.000591)` and `logloss (-0.000144)` with native categoricals.
+- 5-model diverse logit blend (`submissions/blend_v1_07231.csv`) reached **`mean_monthly_ap20 = 0.723082`** (`+0.00238` over baseline).
