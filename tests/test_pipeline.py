@@ -1,0 +1,212 @@
+"""Unit and end-to-end smoke tests for the Lamoda HSE 2026 pipeline."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from src.config import PipelinePaths
+from src.data import prepare_customer_orders
+from src.experiment import run_experiment
+from src.features.registry import build_feature_matrix
+from src.metrics import ap_at_k, evaluate_predictions, top_k_tie_ratio
+from src.submission import validate_submission
+
+
+class TestMetrics(unittest.TestCase):
+    def test_ap_at_20_perfect_and_edge_cases(self) -> None:
+        # N=10, K=ceil(2.0)=2, N_pos=4 -> denom=min(2,4)=2
+        y_true = np.array([1, 1, 1, 1, 0, 0, 0, 0, 0, 0])
+        y_score = np.linspace(1.0, 0.1, 10)
+        self.assertAlmostEqual(ap_at_k(y_true, y_score), 1.0, places=10)
+
+        # N_pos < K: N=10, K=2, N_pos=1 -> denom=min(2,1)=1
+        y_true_sparse = np.array([1, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        self.assertAlmostEqual(ap_at_k(y_true_sparse, y_score), 1.0, places=10)
+
+        # Hand-calculated: top 2 are [1, 0] with N_pos=3 -> denom=2, sum=1/1=1 -> 0.5
+        y_true_half = np.array([1, 0, 1, 1, 0, 0, 0, 0, 0, 0])
+        self.assertAlmostEqual(ap_at_k(y_true_half, y_score), 0.5, places=10)
+
+        # Hand-calculated: top 2 are [0, 1] with N_pos=3 -> denom=2, sum=0 + 1/2 -> 0.25
+        y_true_second = np.array([0, 1, 1, 1, 0, 0, 0, 0, 0, 0])
+        self.assertAlmostEqual(ap_at_k(y_true_second, y_score), 0.25, places=10)
+
+        # Ceiling check: N=11 -> K=ceil(2.2)=3. Top 3 are [1, 0, 1], N_pos=4 -> denom=3
+        # P@1=1.0, P@3=2/3 -> (1 + 2/3) / 3 = 5/9
+        y_11 = np.array([1, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0])
+        s_11 = np.linspace(1.0, 0.0, 11)
+        self.assertAlmostEqual(ap_at_k(y_11, s_11), 5.0 / 9.0, places=10)
+
+        # All zero targets
+        self.assertEqual(ap_at_k(np.zeros(10, dtype=int), y_score), 0.0)
+
+        # NaN raises
+        bad = y_score.copy()
+        bad[0] = np.nan
+        with self.assertRaises(ValueError):
+            ap_at_k(y_true, bad)
+
+    def test_evaluate_predictions_per_date(self) -> None:
+        y = np.array([1, 0, 0, 0, 0, 0, 1, 0, 0, 0])
+        s = np.array([0.9, 0.8, 0.7, 0.6, 0.5, 0.9, 0.8, 0.7, 0.6, 0.5])
+        dates = ["2022-01-01"] * 5 + ["2022-02-01"] * 5
+        # Jan: K=1, top1 is y=1 -> AP=1.0
+        # Feb: K=1, top1 is y=0 -> AP=0.0
+        res = evaluate_predictions(y, s, scoring_dates=dates)
+        self.assertAlmostEqual(res["per_date_ap20"]["2022-01-01"], 1.0)
+        self.assertAlmostEqual(res["per_date_ap20"]["2022-02-01"], 0.0)
+        self.assertAlmostEqual(res["mean_monthly_ap20"], 0.5)
+        self.assertAlmostEqual(top_k_tie_ratio(np.array([0.5] * 10)), 0.5)
+
+
+class TestLeakageAndSubmission(unittest.TestCase):
+    def test_temporal_lag_filter(self) -> None:
+        targets = pd.DataFrame(
+            {"customer_id": [1], "scoring_date": pd.to_datetime(["2022-01-15"])}
+        )
+        # Cutoff = 2022-01-01. Order on 2022-01-01 is valid; 2022-01-02 is a leak!
+        orders = pd.DataFrame(
+            {
+                "customer_id": [1, 1, 1],
+                "order_id": [10, 11, 12],
+                "order_date": pd.to_datetime(["2021-12-20", "2022-01-01", "2022-01-02"]),
+                "product_id": [100, 101, 102],
+                "paid_price": [1000.0, 2000.0, 3000.0],
+                "loyalty_percent": [5.0, 5.0, 10.0],
+                "discount_percent": [0.0, 10.0, 20.0],
+            }
+        )
+        filtered, audit = prepare_customer_orders(targets, orders, lag_days=14)
+        self.assertEqual(len(filtered), 2)
+        self.assertEqual(audit["rows_dropped_future_leak"], 1)
+        self.assertEqual(set(filtered["order_id"]), {10, 11})
+
+        with self.assertRaises(ValueError):
+            prepare_customer_orders(
+                targets, orders, lag_days=14, raise_on_future_leak=True
+            )
+
+    def test_submission_validation(self) -> None:
+        sample = pd.DataFrame({"customer_id": [10, 20, 30], "score": [0.5, 0.5, 0.5]})
+        good = pd.DataFrame({"customer_id": [10, 20, 30], "score": [0.1, 0.5, 0.9]})
+        stats = validate_submission(good, sample)
+        self.assertEqual(stats["n_rows"], 3)
+
+        # Wrong order
+        wrong_order = pd.DataFrame({"customer_id": [20, 10, 30], "score": [0.1, 0.5, 0.9]})
+        with self.assertRaises(ValueError):
+            validate_submission(wrong_order, sample)
+
+        # Constant
+        const_sub = pd.DataFrame({"customer_id": [10, 20, 30], "score": [0.5, 0.5, 0.5]})
+        with self.assertRaises(ValueError):
+            validate_submission(const_sub, sample)
+
+
+class TestEndToEndSmoke(unittest.TestCase):
+    def test_synthetic_pipeline_end_to_end(self) -> None:
+        rng = np.random.default_rng(42)
+        train_dates = ["2022-01-01", "2022-02-01", "2022-03-01"]
+        n_per_cohort = 60
+        train_rows = []
+        cid = 1
+        for dt in train_dates:
+            for _ in range(n_per_cohort):
+                train_rows.append(
+                    {"customer_id": cid, "scoring_date": dt, "target": int(rng.random() < 0.35)}
+                )
+                cid += 1
+        train_df = pd.DataFrame(train_rows)
+        train_df["scoring_date"] = pd.to_datetime(train_df["scoring_date"])
+
+        test_df = pd.DataFrame(
+            {
+                "customer_id": np.arange(cid, cid + 40),
+                "scoring_date": pd.to_datetime(["2022-04-01"] * 40),
+            }
+        )
+        sample_sub = pd.DataFrame({"customer_id": test_df["customer_id"], "score": 0.5})
+
+        products = pd.DataFrame(
+            {
+                "product_id": np.arange(1, 51),
+                "brand": [f"brand_{i % 10}" for i in range(1, 51)],
+                "category": [f"cat_{i % 5}" for i in range(1, 51)],
+                "category2": [f"cat2_{i % 8}" for i in range(1, 51)],
+                "gender_product": [["WOMEN", "MEN", "KIDS"][i % 3] for i in range(1, 51)],
+            }
+        )
+
+        all_targets = pd.concat(
+            [train_df[["customer_id", "scoring_date"]], test_df[["customer_id", "scoring_date"]]],
+            ignore_index=True,
+        )
+        order_rows = []
+        oid = 1
+        for row in all_targets.itertuples(index=False):
+            n_ord = int(rng.integers(1, 6))
+            for _ in range(n_ord):
+                days_ago = int(rng.integers(15, 500))
+                odate = row.scoring_date - pd.Timedelta(days=days_ago)
+                for _ in range(int(rng.integers(1, 3))):
+                    order_rows.append(
+                        {
+                            "customer_id": row.customer_id,
+                            "order_id": oid,
+                            "order_date": odate,
+                            "product_id": int(rng.integers(1, 51)),
+                            "paid_price": float(rng.uniform(500, 15000)),
+                            "loyalty_percent": float(rng.choice([0, 5, 10, 15, 20])),
+                            "discount_percent": float(rng.choice([0, 10, 20, 30, 50])),
+                        }
+                    )
+                oid += 1
+        orders = pd.DataFrame(order_rows)
+
+        X_train, _ = build_feature_matrix(train_df, orders, products)
+        X_test, _ = build_feature_matrix(test_df, orders, products)
+        self.assertEqual(len(X_train), len(train_df))
+        self.assertEqual(len(X_test), len(test_df))
+        self.assertGreater(X_train.shape[1], 40)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            paths = PipelinePaths(
+                data_dir=tmp_path,
+                cache_dir=tmp_path / "cache",
+                experiments_dir=tmp_path / "experiments",
+                oof_dir=tmp_path / "oof",
+                preds_dir=tmp_path / "preds",
+                submissions_dir=tmp_path / "submissions",
+            )
+            res = run_experiment(
+                run_id="smoke_histgbdt",
+                train_df=train_df,
+                test_df=test_df,
+                sample_sub_df=sample_sub,
+                X_train=X_train,
+                X_test=X_test,
+                model_name="histgbdt",
+                model_params={"max_iter": 20, "min_samples_leaf": 5},
+                feature_blocks=["rfm", "temporal", "catalog"],
+                n_splits=3,
+                make_submission=True,
+                notes="synthetic smoke test",
+                paths=paths,
+            )
+            self.assertTrue(0.0 <= res.cv_metrics["mean_monthly_ap20"] <= 1.0)
+            self.assertIsNotNone(res.temporal_mar_ap20)
+            self.assertTrue((paths.oof_dir / "smoke_histgbdt.npy").exists())
+            self.assertTrue((paths.preds_dir / "smoke_histgbdt.npy").exists())
+            self.assertTrue((paths.experiments_dir / "log.csv").exists())
+            self.assertIsNotNone(res.submission_path)
+            self.assertTrue(res.submission_path.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
