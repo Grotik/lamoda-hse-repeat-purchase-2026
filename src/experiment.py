@@ -87,7 +87,7 @@ def _with_fold_features(base: pd.DataFrame, added: pd.DataFrame) -> pd.DataFrame
 def _ranking_fit_kwargs(
     model_name: str, dates: pd.Series, tr_idx: np.ndarray, va_idx: np.ndarray
 ) -> dict[str, pd.Series]:
-    if model_name != "lgb_rank":
+    if model_name not in {"lgb_rank", "xgb_rank", "cat_rank"}:
         return {}
     return {"scoring_dates": dates.iloc[tr_idx], "val_scoring_dates": dates.iloc[va_idx]}
 

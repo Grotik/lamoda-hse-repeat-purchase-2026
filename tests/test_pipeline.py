@@ -5,6 +5,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
@@ -12,7 +13,7 @@ from sklearn.model_selection import StratifiedKFold
 
 from src.config import PipelinePaths
 from src.data import prepare_customer_orders
-from src.experiment import run_experiment
+from src.experiment import _ranking_fit_kwargs, run_experiment
 from src.features.infold import InFoldCatalogTransformer
 from src.features.registry import build_feature_matrix
 from src.metrics import ap_at_k, evaluate_predictions, top_k_tie_ratio
@@ -511,37 +512,94 @@ class TestInFoldCatalog(unittest.TestCase):
         )
 
 
-class TestLightGBMRank(unittest.TestCase):
-    def test_ranker_uses_cohort_pure_queries_and_finite_scores(self) -> None:
+class TestCohortRankers(unittest.TestCase):
+    def setUp(self) -> None:
         rng = np.random.default_rng(11)
         dates = pd.Series(["2022-01-01"] * 700 + ["2022-02-01"] * 1100)
-        dates = dates.iloc[rng.permutation(len(dates))].reset_index(drop=True)
-        order, groups = _cohort_query_order(dates, seed=42)
-        self.assertEqual(groups, [700, 500, 600])
-        np.testing.assert_array_equal(np.sort(order), np.arange(len(dates)))
-        for query in np.split(order, np.cumsum(groups)[:-1]):
-            self.assertEqual(dates.iloc[query].nunique(), 1)
-        np.testing.assert_array_equal(order, _cohort_query_order(dates, seed=42)[0])
-        self.assertFalse(np.array_equal(order, _cohort_query_order(dates, seed=1024)[0]))
+        self.dates = dates.iloc[rng.permutation(len(dates))].reset_index(drop=True)
+        self.features = pd.DataFrame(rng.standard_normal((len(dates), 3)), columns=["rfm_a", "rfm_b", "rfm_c"])
+        self.target = (self.features["rfm_a"] + 0.5 * rng.standard_normal(len(dates)) > 0).to_numpy(dtype=np.int64)
+        self.validation = rng.permutation(len(dates))[:200]
+        self.training = np.setdiff1d(np.arange(len(dates)), self.validation)
 
-        features = pd.DataFrame(rng.standard_normal((len(dates), 3)), columns=["rfm_a", "rfm_b", "rfm_c"])
-        target = (features["rfm_a"] + 0.5 * rng.standard_normal(len(dates)) > 0).to_numpy(dtype=np.int64)
-        validation = rng.permutation(len(dates))[:200]
-        training = np.setdiff1d(np.arange(len(dates)), validation)
-        model = create_model("lgb_rank", {
-            "n_jobs": 2, "n_estimators": 16, "early_stopping_rounds": 4,
-            "colsample_bytree": 1.0, "min_child_samples": 10, "reg_alpha": 0.0,
-        })
+    def _fit_and_check(self, name, params, *, cat_cols=None):
+        model = create_model(name, params)
+        fit_dates = _ranking_fit_kwargs(name, self.dates, self.training, self.validation)
         model.fit(
-            features.iloc[training], target[training], features.iloc[validation], target[validation],
-            scoring_dates=dates.iloc[training], val_scoring_dates=dates.iloc[validation],
+            self.features.iloc[self.training], self.target[self.training],
+            self.features.iloc[self.validation], self.target[self.validation],
+            cat_cols=cat_cols, **fit_dates,
         )
-        scores = model.predict_proba(features.iloc[validation])
-        self.assertEqual(scores.shape, (len(validation),))
+        scores = model.predict_proba(self.features.iloc[self.validation])
+        self.assertEqual(scores.shape, (len(self.validation),))
         self.assertEqual(scores.dtype, np.float64)
         self.assertTrue(np.isfinite(scores).all() and ((0.0 < scores) & (scores < 1.0)).all())
         self.assertGreater(scores.std(), 0.0)
+        self.assertEqual(len(model.get_feature_importance(list(self.features.columns))), self.features.shape[1])
+        return model
+
+    def _assert_cohort_pure(self, indexes, groups, expected_rows):
+        np.testing.assert_array_equal(np.sort(indexes), np.sort(expected_rows))
+        self.assertEqual(sum(groups), len(indexes))
+        for query in np.split(indexes, np.cumsum(groups)[:-1]):
+            self.assertEqual(self.dates.loc[query].nunique(), 1)
+
+    def test_lightgbm_ranker_uses_cohort_pure_queries_and_finite_scores(self) -> None:
+        dates = self.dates
+        order, groups = _cohort_query_order(dates, seed=42)
+        self.assertEqual(groups, [700, 500, 600])
+        self._assert_cohort_pure(order, groups, np.arange(len(dates)))
+        np.testing.assert_array_equal(order, _cohort_query_order(dates, seed=42)[0])
+        self.assertFalse(np.array_equal(order, _cohort_query_order(dates, seed=1024)[0]))
+
+        model = self._fit_and_check("lgb_rank", {
+            "n_jobs": 2, "n_estimators": 16, "early_stopping_rounds": 4,
+            "colsample_bytree": 1.0, "min_child_samples": 10, "reg_alpha": 0.0,
+        })
         self.assertIn("ndcg@100", model.model.evals_result_["valid_0"])
+
+    def test_lightgbm_ranker_accepts_custom_query_size_and_eval_at(self) -> None:
+        from lightgbm import LGBMRanker
+
+        with patch.object(LGBMRanker, "fit", autospec=True, side_effect=LGBMRanker.fit) as fit:
+            model = self._fit_and_check("lgb_rank", {
+                "objective": "rank_xendcg", "n_jobs": 2, "n_estimators": 16, "early_stopping_rounds": 4,
+                "colsample_bytree": 1.0, "min_child_samples": 10, "reg_alpha": 0.0,
+                "query_size": 1000, "eval_at": [200],
+            })
+        kwargs = fit.call_args.kwargs
+        self.assertEqual(len(kwargs["group"]), 2)
+        self._assert_cohort_pure(fit.call_args.args[1].index.to_numpy(), kwargs["group"], self.training)
+        self.assertEqual(list(model.model.evals_result_["valid_0"]), ["ndcg@200"])
+
+    def test_xgboost_ranker_receives_cohort_pure_groups(self) -> None:
+        from xgboost import XGBRanker
+
+        with patch.object(XGBRanker, "fit", autospec=True, side_effect=XGBRanker.fit) as fit:
+            model = self._fit_and_check("xgb_rank", {
+                "n_jobs": 2, "n_estimators": 16, "early_stopping_rounds": 4,
+                "colsample_bytree": 1.0, "min_child_weight": 1, "reg_alpha": 0.0,
+            })
+        kwargs = fit.call_args.kwargs
+        self._assert_cohort_pure(fit.call_args.args[1].index.to_numpy(), kwargs["group"], self.training)
+        self._assert_cohort_pure(kwargs["eval_set"][0][0].index.to_numpy(), kwargs["eval_group"][0], self.validation)
+        self.assertIn("ndcg@100", model.model.evals_result()["validation_0"])
+
+    def test_catboost_ranker_receives_cohort_pure_pool_group_ids(self) -> None:
+        from catboost import Pool
+
+        self.features["category"] = pd.Categorical(np.where(self.features["rfm_b"] > 0, "a", "b"))
+        with patch("catboost.Pool", wraps=Pool) as pool:
+            self._fit_and_check("cat_rank", {
+                "thread_count": 2, "iterations": 16, "early_stopping_rounds": 4,
+            }, cat_cols=["category"])
+        self.assertEqual(pool.call_count, 2)
+        for call, rows in zip(pool.call_args_list, (self.training, self.validation)):
+            group_ids = call.kwargs["group_id"]
+            starts = np.flatnonzero(np.diff(group_ids)) + 1
+            groups = np.diff(np.r_[0, starts, len(group_ids)])
+            np.testing.assert_array_equal(group_ids, np.repeat(np.arange(len(groups)), groups))
+            self._assert_cohort_pure(call.args[0].index.to_numpy(), groups, rows)
 
 
 class TestEndToEndSmoke(unittest.TestCase):
