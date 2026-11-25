@@ -18,16 +18,16 @@ Shared task queue for coordinating work on **Lamoda HSE Repeat Purchase 2026**.
 - **Owner**: Codex
 - **Goal**: Prepare Python virtual environment with all ML libraries and inspect real `orders.parquet` + `products.parquet` distributions before building new features.
 - **Instructions**:
-  1. Create `.venv` in project root (`python -m venv .venv`) and install `requirements.txt`.
-  2. Run `python -m unittest discover -s tests -v` inside `.venv` to confirm green tests.
-  3. Run `python scripts/eda.py` and verify `experiments/eda_summary.json` is generated.
+  1. Create `.venv` in project root (`python -m venv .venv`) and install `requirements.txt` via `.\.venv\Scripts\python.exe -m pip install -r requirements.txt` (always use `.\.venv\Scripts\python.exe` so Windows PowerShell never falls back to global Python).
+  2. Run `.\.venv\Scripts\python.exe -m unittest discover -s tests -v` to confirm green tests.
+  3. Run `.\.venv\Scripts\python.exe scripts/eda.py` and verify `experiments/eda_summary.json` is generated.
   4. Check and report in the Result block below:
      - `rows_dropped_future_leak` (is 14-day lag already enforced in `orders.parquet`?)
      - Exact ranges of `discount_percent` and `loyalty_percent` (`0..1` vs `0..100`)
      - Count of `paid_price <= 0` (returns / zero-price items)
      - Missingness in `orders` and `products`
      - Any customers with 0 valid orders in `train` or `test`
-- **Acceptance**: `.venv` works, unit tests pass, `experiments/eda_summary.json` exists.
+- **Acceptance**: `.venv` works, unit tests pass, `experiments/eda_summary.json` exists. Set Status to `READY_FOR_REVIEW`.
 - **Result**:
   - _Fill in after running_
 
@@ -62,8 +62,8 @@ Shared task queue for coordinating work on **Lamoda HSE Repeat Purchase 2026**.
 - **Depends on**: `T02`
 - **Goal**: Establish 3-family baseline scores on identical `rfm,temporal,catalog` cached features and verify initial ensemble gain.
 - **Instructions**:
-  1. Run `baseline_cat_v1` (`--model catboost --features rfm,temporal,catalog --use-cache`) and `baseline_xgb_v1` (`--model xgboost --features rfm,temporal,catalog --use-cache`).
-  2. Run `scripts/blend.py` in `prob`, `rank`, and `logit` modes across `baseline_lgb_v1,baseline_cat_v1,baseline_xgb_v1`.
+  1. Run `.\.venv\Scripts\python.exe scripts/run_experiment.py --name baseline_cat_v1 --model catboost --features rfm,temporal,catalog --use-cache --notes "catboost baseline anchor"` and `.\.venv\Scripts\python.exe scripts/run_experiment.py --name baseline_xgb_v1 --model xgboost --features rfm,temporal,catalog --use-cache --notes "xgboost baseline anchor"`.
+  2. Run `.\.venv\Scripts\python.exe scripts/blend.py --runs baseline_lgb_v1,baseline_cat_v1,baseline_xgb_v1 --mode prob` (and repeat for `--mode rank` and `--mode logit`).
   3. Record all metrics in the Result block below and set Status to `READY_FOR_REVIEW`.
 - **Acceptance**: All 3 runs logged in `experiments/log.csv` with OOF/preds saved; blend OOF reported.
 - **Result**:

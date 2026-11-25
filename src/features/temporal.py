@@ -85,9 +85,4 @@ class TemporalRhythmFeatureBlock:
             in_target_season.groupby(b_tmp[ID_COL]).mean().reindex(customers, fill_value=0.0)
         )
 
-        # Cyclic scoring month (safe seasonal indicator without raw date leak)
-        target_months = pd.to_datetime(ctx.targets.set_index(ID_COL)[DATE_COL]).dt.month
-        feats["scoring_month_sin"] = np.sin(2.0 * np.pi * target_months / 12.0)
-        feats["scoring_month_cos"] = np.cos(2.0 * np.pi * target_months / 12.0)
-
         return feats
