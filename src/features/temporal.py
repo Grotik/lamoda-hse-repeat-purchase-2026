@@ -58,7 +58,7 @@ class TemporalRhythmFeatureBlock:
         feats["active_quarters"] = b_tmp.groupby(ID_COL, sort=False)["yq"].nunique()
 
         # Weekend shopping share
-        is_weekend = b_tmp["order_date"].dt.dayofweek >= 5
+        is_weekend = b_tmp["order_date"].dt.day_of_week >= 5
         feats["weekend_order_share"] = is_weekend.groupby(b_tmp[ID_COL]).mean()
 
         # Same 3-month target season 1 year ago:

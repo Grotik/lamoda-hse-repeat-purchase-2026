@@ -1,2 +1,5 @@
 timestamp,run_id,model,feature_blocks,n_features,mean_monthly_ap20,jan_ap20,feb_ap20,mar_ap20,temporal_mar_ap20,ap20_pooled,p20_pooled,roc_auc,pr_auc,logloss,top20_tie_ratio,notes
 2026-11-25T16:14:32,baseline_lgb_v1,lightgbm,"rfm,temporal,catalog",111,0.720702,0.732852,0.714114,0.715139,0.711895,0.721538,0.807267,0.846484,0.756365,0.451246,0.0,initial lightgbm baseline on rfm+temporal+catalog
+2026-11-25T16:28:50,baseline_cat_v1,catboost,"rfm,temporal,catalog",111,0.718407,0.731705,0.714404,0.709113,0.704723,0.718792,0.805133,0.84588,0.755059,0.452007,0.0,catboost baseline anchor
+2026-11-25T16:30:19,baseline_xgb_v1,xgboost,"rfm,temporal,catalog",111,0.720215,0.729752,0.713244,0.717648,0.710968,0.719581,0.805,0.846106,0.755925,0.451648,0.001733,xgboost baseline anchor
+2026-11-25T16:34:54,fe_lgb_sessions_v1,lightgbm,"rfm,temporal,catalog,sessions_rhythm",167,0.71982,0.72894,0.713561,0.716959,0.713546,0.719937,0.806067,0.846266,0.75573,0.451561,0.0,add sessions_rhythm block

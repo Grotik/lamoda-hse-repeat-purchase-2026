@@ -108,6 +108,99 @@ class TestLeakageAndSubmission(unittest.TestCase):
             validate_submission(const_sub, sample)
 
 
+class TestSessionsRhythm(unittest.TestCase):
+    def test_sessions_order_days_and_cutoff(self) -> None:
+        targets = pd.DataFrame(
+            {
+                "customer_id": [2, 1, 3, 4],
+                "scoring_date": ["2022-05-01", "2022-04-01", "2022-05-01", "2022-05-01"],
+            }
+        )
+        order_rows = [
+            (1, 10, "2022-01-01"),
+            (1, 11, "2022-01-15"),
+            (1, 12, "2022-02-01"),
+            (1, 13, "2022-02-13"),
+            (1, 14, "2022-03-01"),
+            (1, 15, "2022-03-08"),
+            (1, 16, "2022-03-08"),
+            (1, 16, "2022-03-08"),  # Another item in the same basket.
+            (1, 17, "2022-03-11"),
+            (1, 18, "2022-03-18"),  # Exactly at the cutoff.
+            (1, 19, "2022-03-19"),  # After the cutoff.
+            (2, 20, "2022-03-01"),
+            (2, 21, "2022-03-22"),
+            (4, 22, "2022-02-10"),
+        ]
+        orders = pd.DataFrame(order_rows, columns=["customer_id", "order_id", "order_date"]).assign(
+            product_id=100, paid_price=10.0, loyalty_percent=0.0, discount_percent=0.0
+        )
+        products = pd.DataFrame({"product_id": [100]})
+        blocks = ["sessions_rhythm"]
+        result, meta = build_feature_matrix(targets, orders, products, block_names=blocks)
+        without_future, _ = build_feature_matrix(
+            targets, orders.loc[orders["order_id"] != 19], products, block_names=blocks
+        )
+        empty, _ = build_feature_matrix(targets, orders.iloc[:0], products, block_names=blocks)
+        self.assertEqual(meta["audit"]["rows_dropped_future_leak"], 1)
+        pd.testing.assert_frame_equal(result, without_future)
+        pd.testing.assert_index_equal(result.columns, empty.columns)
+        self.assertEqual(result.shape, (4, 56))
+        self.assertFalse(np.isinf(result.to_numpy()).any())
+
+        features = result.set_axis(targets["customer_id"])
+        expected = {
+            "n_order_days": 8,
+            "orders_per_order_day": 9 / 8,
+            "same_day_order_share": 2 / 9,
+            "n_sessions_7d": 5,
+            "n_sessions_14d": 3,
+            "orders_per_session_7d": 9 / 5,
+            "orders_per_session_14d": 3,
+            "burst_order_share_3d": 2 / 8,
+            "burst_order_share_7d": 4 / 8,
+            "sessions7_30d": 1,
+            "sessions7_60d": 3,
+            "sessions7_90d": 5,
+            "decay_sessions7_hl30": np.exp2(-np.array([0, 33, 45, 62, 76]) / 30).sum(),
+            "s7_gap_mean": 14.75,
+            "s7_gap_median": 15,
+            "s7_gap_min": 12,
+            "s7_gap_max": 17,
+            "s7_gap_last": 16,
+            "last1_days_ago": 0,
+            "last2_days_ago": 7,
+            "last5_days_ago": 33,
+            "last_day_gap_1": 7,
+            "last_day_gap_2": 3,
+            "last_day_gap_3": 7,
+            "day_gap_diff_1_2": 4,
+            "day_gap_ratio_1_2": 7 / 3,
+            "active_weeks_all": 7,
+            "active_months_90d": 3,
+            "active_month_density": 3 / (76 / 30 + 1),
+            "months_since_last_order_month": 0,
+            "recent_active_month_streak": 3,
+            "tx_rate_per_90d": 5 / ((76 + 30) / 90),
+        }
+        for name, value in expected.items():
+            with self.subTest(feature=name):
+                self.assertAlmostEqual(float(features.loc[1, name]), value, places=6)
+
+        self.assertEqual(features.loc[2, "months_since_last_order_month"], 1)
+        self.assertEqual(features.loc[2, "recent_active_month_streak"], 1)
+        self.assertEqual(features.loc[4, "recent_active_month_streak"], 0)
+        self.assertEqual(features.loc[3, "n_sessions_7d"], 0)
+        self.assertTrue(np.isnan(features.loc[3, "last1_days_ago"]))
+        self.assertTrue(np.isnan(features.loc[2, "last3_days_ago"]))
+        recency, tenure = 26, 47
+        alive = 1 / (1 + (recency / (tenure + 1)) ** 2)
+        self.assertAlmostEqual(float(features.loc[2, "p_alive_empirical"]), alive)
+        self.assertAlmostEqual(
+            float(features.loc[2, "gamma_hazard_90d"]), alive * -np.expm1(-90 / (21 + 1))
+        )
+
+
 class TestEndToEndSmoke(unittest.TestCase):
     def test_synthetic_pipeline_end_to_end(self) -> None:
         rng = np.random.default_rng(42)
@@ -168,8 +261,9 @@ class TestEndToEndSmoke(unittest.TestCase):
                 oid += 1
         orders = pd.DataFrame(order_rows)
 
-        X_train, _ = build_feature_matrix(train_df, orders, products)
-        X_test, _ = build_feature_matrix(test_df, orders, products)
+        blocks = ["rfm", "temporal", "catalog", "sessions_rhythm"]
+        X_train, _ = build_feature_matrix(train_df, orders, products, block_names=blocks)
+        X_test, _ = build_feature_matrix(test_df, orders, products, block_names=blocks)
         self.assertEqual(len(X_train), len(train_df))
         self.assertEqual(len(X_test), len(test_df))
         self.assertGreater(X_train.shape[1], 40)
@@ -193,7 +287,7 @@ class TestEndToEndSmoke(unittest.TestCase):
                 X_test=X_test,
                 model_name="histgbdt",
                 model_params={"max_iter": 20, "min_samples_leaf": 5},
-                feature_blocks=["rfm", "temporal", "catalog"],
+                feature_blocks=blocks,
                 n_splits=3,
                 make_submission=True,
                 notes="synthetic smoke test",
@@ -201,6 +295,9 @@ class TestEndToEndSmoke(unittest.TestCase):
             )
             self.assertTrue(0.0 <= res.cv_metrics["mean_monthly_ap20"] <= 1.0)
             self.assertIsNotNone(res.temporal_mar_ap20)
+            self.assertTrue(np.isfinite(res.temporal_mar_ap20))
+            self.assertTrue(np.isfinite(res.oof_preds).all())
+            self.assertTrue(np.isfinite(res.test_preds).all())
             self.assertTrue((paths.oof_dir / "smoke_histgbdt.npy").exists())
             self.assertTrue((paths.preds_dir / "smoke_histgbdt.npy").exists())
             self.assertTrue((paths.experiments_dir / "log.csv").exists())

@@ -11,67 +11,44 @@ Shared task queue for coordinating work on **Lamoda HSE Repeat Purchase 2026**.
 
 ---
 
-## Architect Insights (from T01/T02 Deep-Dive & Error Analysis)
-1. **Clean data**: 1,213,206 item rows, 564,710 products, 0 nulls, 0 future-lag leaks, 0 customers with 0 orders. `discount_percent` in `[0, 81]`, `loyalty_percent` in `[0, 56]` (both `0..100` scale). `paid_price` is normalized (`[0.0, 1866.4]`, median `24.94`).
-2. **Top-20% False Positive diagnosis (CRITICAL)**: Inside the Top-20% (`precision = 0.8073`), True Positives have `gap_min = 19.6d` whereas False Positives have `gap_min = 9.5d` (`z = +0.191`). Customers placing clustered/split orders in a single burst look artificially frequent to raw `n_orders`/`decay_orders`. **Action**: build de-bursted shopping-session features (`T04`).
-3. **March 2022 macro shock in `2022-04-01` test cohort (CRITICAL)**: In the last 30d before cutoff (`Feb 16 – Mar 18, 2022`), test cohort orders jumped `+45%` (`27.4k` vs `~19k`), active customers `+50%` (`9.4k` vs `~6.3k`), `mean_price +20%` (`51.4` vs `42.7`), `mean_disc -10pp` (`20.5%` vs `30.8%`). **Action**: add strictly within-cohort rank-percentile/z-score normalization (`T06`) and monitor `temporal_mar_ap20` closely.
-4. **Catalog structure**: Only `7` top-level `category` values (`CLOTHES`, `FOOTWEAR`, `ACCESSORIES`, `PERFUME & BEAUTY`, `HOME`, etc.), `103` `category2`, `4505` `brand`, `3` `gender_product` (`WOMEN`, `MEN+UNISEX`, `KIDS`).
+## Architect Insights & Current Best Benchmarks
+- **Current Best Single Model**: `baseline_lgb_v1` — `mean_monthly_ap20 = 0.720702` (`0.720813` after fixing LightGBM early stopping to smooth `binary_logloss`), `temporal_mar_ap20 = 0.711895`.
+- **Current Best Temporal Holdout**: `fe_lgb_sessions_v1` — `temporal_mar_ap20 = 0.713546` (`+0.001651` over baseline!).
+- **Current Best Blends**:
+  - 3-family equal logit blend (`baseline_lgb_v1 + cat_v1 + xgb_v1`): **`0.721653`** (`+0.000951`).
+  - 2-model feature-diverse blend (`0.7 * baseline_lgb_v1 + 0.3 * fe_lgb_sessions_v1`): **`0.722442`** (`+0.001740`, `logloss 0.450935`!).
+- **Key Diagnosis from T04**: Adding all `56` `sessions_rhythm` columns at once introduced collinearity/overfitting (trees stopped ~60 iters earlier, `logloss` rose `0.45098 -> 0.45131`), even though the top session features (`decay_sessions7_hl180`, `decay_days_hl180`, `p_alive_empirical`, `orders_per_session_14d`, `recency_minus_s7_gap_mean`) drove #1/#2/#4 gain and `+0.00165` on March temporal holdout!
+- **Engineering Fixes Applied by Architect**:
+  - `src/models/gbdt.py`: LightGBM now stops early on smooth `binary_logloss` (`first_metric_only=True`) and uses LightGBM 4.7 `eval_X`/`eval_y` (eliminating warning + noisy AP@20% early stopping).
+  - `src/features/temporal.py`: switched deprecated `dt.dayofweek` to `dt.day_of_week`.
+- **Feature Discipline Rule Going Forward**: Keep new feature blocks **lean and non-redundant** (~12–25 orthogonal features per block, avoid duplicating existing windows/decays!).
 
 ---
 
 ## Active Queue
 
-### [T03] CatBoost & XGBoost Baseline Anchors + Initial Blend Check
+### [T04b] Lean `sessions_core` Ablation (Prune Redundant Columns from `sessions_rhythm`)
 - **Status**: `TODO`
 - **Owner**: Codex
-- **Depends on**: `T02` (`DONE`)
-- **Goal**: Establish 3-family baseline scores on identical `rfm,temporal,catalog` cached features and verify initial ensemble gain.
+- **Depends on**: `T04` (`DONE`)
+- **Hypothesis**: Keeping only the ~14 highest-signal, non-redundant session/burst/survival features from `sessions_rhythm` (instead of all 56) will preserve the `+0.00165` March temporal gain while removing overfitting on Jan/Feb and beating `0.720813` single-model CV!
 - **Instructions**:
-  1. Run:
+  1. Register a lightweight block `sessions_core` in `src/features/sessions_rhythm.py` (reusing `SessionsRhythmFeatureBlock` and selecting ONLY these 14 orthogonal columns):
+     - `decay_sessions7_hl180`, `decay_sessions7_hl90`, `decay_sessions7_hl365`, `decay_days_hl180`
+     - `p_alive_empirical`, `expected_90d_poisson`
+     - `orders_per_session_7d`, `orders_per_session_14d`, `same_day_order_share`, `burst_order_share_7d`
+     - `recency_minus_s7_gap_mean`, `recency_over_s7_gap_median`, `s7_gap_cv`, `active_month_density`
+  2. Register `"sessions_core"` in `FEATURE_REGISTRY` inside `src/features/registry.py`.
+  3. First re-run the clean LightGBM anchor with the updated `logloss` early stopping on baseline features (`baseline_lgb_v2`):
      ```powershell
-     .\.venv\Scripts\python.exe scripts/run_experiment.py --name baseline_cat_v1 --model catboost --features rfm,temporal,catalog --use-cache --notes "catboost baseline anchor"
-     .\.venv\Scripts\python.exe scripts/run_experiment.py --name baseline_xgb_v1 --model xgboost --features rfm,temporal,catalog --use-cache --notes "xgboost baseline anchor"
+     .\.venv\Scripts\python.exe scripts/run_experiment.py --name baseline_lgb_v2 --model lightgbm --features rfm,temporal,catalog --use-cache --notes "lgb anchor with smooth logloss early stopping"
      ```
-  2. Run `.\.venv\Scripts\python.exe scripts/blend.py --runs baseline_lgb_v1,baseline_cat_v1,baseline_xgb_v1 --mode prob` (and repeat for `--mode rank` and `--mode logit`).
-  3. Record all metrics in the Result block below and set Status to `READY_FOR_REVIEW`.
-- **Acceptance**: Both runs logged in `experiments/log.csv` with OOF/preds saved; blend OOF reported.
-- **Result**:
-  - _Fill in after running_
-
----
-
-### [T04] Feature Block `sessions_rhythm` — De-bursted Shopping Sessions, Multi-Scale Decay & BG/NBD Proxies
-- **Status**: `TODO`
-- **Owner**: Codex
-- **Depends on**: `T02` (`DONE`)
-- **Hypothesis**: Collapsing same-day and <=7d/<=14d burst/split orders into distinct shopping episodes will directly reduce Top-20% false positives caused by one-off shopping binges (`gap_min` FP=9.5d vs TP=19.6d) and strengthen our #1 signal family (`decay_orders` + `recency/gap`).
-- **Instructions**:
-  1. Create `src/features/sessions_rhythm.py` implementing `SessionsRhythmFeatureBlock` (`name = "sessions_rhythm"`) and register it in `src/features/registry.py`.
-  2. Vectorized implementation (no slow Python loops over 100k customers; use numpy/pandas groupby + shift/cumsum on sorted `ctx.baskets`):
-     - **Unique order dates**: collapse `ctx.baskets` to distinct `(customer_id, order_date)` rows:
-       - `n_order_days`, `orders_per_order_day`, `same_day_order_share` (fraction of baskets sharing a date with another basket).
-     - **Shopping episodes (sessions)**: on sorted `ctx.baskets`, start a new 7-day session whenever `gap_days > 7` (and separately a 14-day session whenever `gap_days > 14`):
-       - `n_sessions_7d`, `n_sessions_14d`, `orders_per_session_7d`, `orders_per_session_14d`.
-       - `burst_order_share_3d`, `burst_order_share_7d` (fraction of inter-order gaps `<= 3` / `<= 7` days).
-       - Session-7d multi-window counts (`sessions7_30d/60d/90d/180d/365d`) and smooth exponential decay (`decay_sessions7_hl{30,60,90,180,365}` + `decay_days_hl{60,180}` + `decay_orders_hl60` and `decay_orders_hl270`).
-       - Session-7d inter-session gaps: `s7_gap_mean`, `s7_gap_median`, `s7_gap_std`, `s7_gap_min`, `s7_gap_max`, `s7_gap_last`, `s7_gap_cv`, `recency_over_s7_gap_mean`, `recency_over_s7_gap_median`, `recency_minus_s7_gap_mean`, `recency_zscore_s7_gap`.
-     - **Fine-grained last-N sequence & acceleration** (on unique order dates):
-       - `last1_days_ago` .. `last5_days_ago` (NaN if fewer than k order days), `last_day_gap_1` .. `last_day_gap_3`, `day_gap_diff_1_2` (`last_day_gap_1 - last_day_gap_2`), `day_gap_ratio_1_2`.
-     - **Active calendar consistency**:
-       - `active_weeks_all`, `active_weeks_180d`, `active_months_90d`, `active_months_180d`, `active_months_365d`, `active_month_density` (`active_months / (tenure_days/30 + 1)`).
-       - `months_since_last_order_month` and `recent_active_month_streak` (consecutive calendar months with >=1 order ending at cutoff month or cutoff-1 month).
-     - **BG/NBD / Survival analytical proxies**:
-       - `tx_rate_per_90d = n_sessions_7d / ((tenure_days + 30.0) / 90.0)`
-       - `p_alive_empirical = 1.0 / (1.0 + np.power(np.maximum(recency_days, 1.0) / np.maximum(tenure_days + 1.0, 1.0), np.maximum(n_sessions_7d, 1.0)))` (clip exponent to `<= 20` to avoid overflow/underflow)
-       - `expected_90d_poisson = p_alive_empirical * (1.0 - np.exp(-tx_rate_per_90d))`
-       - `gamma_hazard_90d`: using `(s7_gap_mean, s7_gap_std)` or exponential fallback `1 - exp(-90 / (s7_gap_mean + 1))` multiplied by `p_alive_empirical`.
-  3. Add unit test coverage in `tests/test_pipeline.py` (confirming `sessions_rhythm` builds cleanly with zero NaN/Inf issues in CV and correctly collapses same-day / 7-day bursts).
-  4. Run tests (`.\.venv\Scripts\python.exe -m unittest discover -s tests -v`), then run A/B experiment vs `baseline_lgb_v1`:
+  4. Then run A/B test with `sessions_core`:
      ```powershell
-     .\.venv\Scripts\python.exe scripts/run_experiment.py --name fe_lgb_sessions_v1 --model lightgbm --features rfm,temporal,catalog,sessions_rhythm --use-cache --notes "add sessions_rhythm block"
+     .\.venv\Scripts\python.exe scripts/run_experiment.py --name fe_lgb_sessions_core_v1 --model lightgbm --features rfm,temporal,catalog,sessions_core --use-cache --notes "lean 14-feature sessions_core ablation"
      ```
-  5. Record exact delta vs `baseline_lgb_v1` (`0.720702` CV / `0.711895` temporal_mar) and top new features in Result below; set Status to `READY_FOR_REVIEW`.
-- **Acceptance**: Both `mean_monthly_ap20` and `temporal_mar_ap20` improve over `baseline_lgb_v1`, tests pass, zero leakage.
+  5. Run unit tests (`.\.venv\Scripts\python.exe -m unittest discover -s tests -v`), record exact deltas vs `baseline_lgb_v2` in Result below, and set Status to `READY_FOR_REVIEW`.
+- **Acceptance**: Clean A/B comparison against `baseline_lgb_v2`; keep `sessions_core` for `T05` if both `mean_monthly_ap20` and `temporal_mar_ap20` improve (or log exact decision).
 - **Result**:
   - _Fill in after running_
 
@@ -80,46 +57,45 @@ Shared task queue for coordinating work on **Lamoda HSE Repeat Purchase 2026**.
 ### [T05] Feature Block `pricing_category` — 7-Category Mix, Reconstructed Full Price & Loyalty Dynamics
 - **Status**: `TODO`
 - **Owner**: Codex
-- **Depends on**: `T04`
+- **Depends on**: `T04b`
 - **Hypothesis**: Explicit per-category (`CLOTHES`, `FOOTWEAR`, `PERFUME & BEAUTY`, `HOME`, `ACCESSORIES`, etc.) shares/recencies, true pre-discount prices (`0..100` scale verified in EDA), cohort-causal relative price vs `category2` median, and loyalty-tier trajectory add orthogonal assortment and VIP-status signal to pure RFM/rhythm.
 - **Instructions**:
   1. Create `src/features/pricing_category.py` implementing `PricingCategoryFeatureBlock` (`name = "pricing_category"`) and register it in `src/features/registry.py`.
-  2. Features (all strictly from `ctx.orders` / `ctx.baskets`, zero future leakage):
-     - **All 7 `category` shares & recencies**: item share, spend share, and `days_since_last_<cat>` (or `has_<cat>_180d`) for every `category` value. Normalize column names safely (`re.sub(r"[^a-z0-9]+", "_", val.lower()).strip("_")`).
+  2. Keep the block **lean (~25–30 orthogonal features)**, strictly from `ctx.orders` / `ctx.baskets`, zero future leakage:
+     - **All 7 `category` shares & recencies**: item share (`cat_item_share_<cat>`) and recency (`cat_recency_<cat>`, NaN if never bought) for each of the 7 `category` values (14 cols total). Normalize names with `re.sub(r"[^a-z0-9]+", "_", val.lower()).strip("_")`.
      - **Reconstructed full price** (`discount_percent` is `0..100`):
        - `full_price = paid_price / np.clip(1.0 - discount_percent / 100.0, 0.05, 1.0)`
-       - `discount_amount = full_price - paid_price`
-       - Customer `mean/max/sum` of `full_price`, `total_discount_saved`, `effective_discount_rate = 1 - sum(paid_price) / (sum(full_price) + 1e-5)`.
+       - `mean_full_price`, `effective_discount_rate = 1 - sum(paid_price) / (sum(full_price) + 1e-5)`.
      - **Cohort-causal relative price vs `category2`**:
-       - Compute median `paid_price` per `(scoring_date, category2)` using ONLY `ctx.orders` of that `scoring_date` (strictly `<= cutoff_date` — NEVER pool across scoring dates!). Wait: also check fallback to overall pre-cutoff if needed, or per `scoring_date` median directly.
-       - Compute `item_rel_price = paid_price / (cat2_median_price + 1e-3)` and aggregate `mean`, `std`, `last_order` per customer (budget vs premium buyer within their chosen categories!).
+       - Compute median `paid_price` per `(scoring_date, category2)` using ONLY `ctx.orders` of that exact `scoring_date` (strictly `<= cutoff_date`, NEVER pooled across cohorts!).
+       - `rel_price_cat2_mean`, `rel_price_cat2_std`, `rel_price_cat2_last_order` (`paid_price / (cat2_median + 1e-3)`).
      - **Loyalty & discount dynamics** (`loyalty_percent` is `0..100`):
-       - `loyalty_mean_90d`, `loyalty_mean_365d`, `loyalty_trend_90_365`, `loyalty_max_minus_mean`, `loyalty_ge10_order_share`, `loyalty_ge15_order_share`, `loyalty_ge20_order_share`, `days_since_last_loyalty_order`.
-       - `heavy_discount_share_30` (`discount_percent >= 30`), `heavy_discount_share_50` (`discount_percent >= 50`), `discount_mean_90d`, `discount_trend_90_365`.
-     - **Basket trend**: `aov_last3_mean`, `aov_last3_over_all`, `items_last3_mean`, `items_last3_over_all`, `zero_price_item_count`.
-  3. Run unit tests + A/B experiment on LightGBM (cumulative on top of kept blocks from `T04`):
-     ```powershell
-     .\.venv\Scripts\python.exe scripts/run_experiment.py --name fe_lgb_pricing_cat_v1 --model lightgbm --features rfm,temporal,catalog,sessions_rhythm,pricing_category --use-cache --notes "add pricing_category block"
-     ```
-  4. Log delta vs previous best in Result block and set Status to `READY_FOR_REVIEW`.
-- **Acceptance**: Improves `mean_monthly_ap20` without degrading `temporal_mar_ap20`; strictly cohort-causal stats.
+       - `loyalty_mean_90d`, `loyalty_trend_90_365` (`loyalty_mean_90d - loyalty_mean_365d`), `loyalty_ge15_order_share`, `days_since_last_loyalty_order`.
+       - `heavy_discount_share_30`, `discount_mean_90d`, `discount_trend_90_365`.
+     - **Basket recent trend**: `aov_last3_over_all`, `items_last3_over_all`.
+  3. Add unit test in `tests/test_pipeline.py` (including cohort-causal check verifying `rel_price_cat2` for cohort A does NOT change when cohort B prices change!).
+  4. Run unit tests + A/B experiment on LightGBM using the best winning feature set from `T04b` + `pricing_category`:
+     - Name: `fe_lgb_pricing_cat_v1`
+  5. Log delta vs previous best in Result block and set Status to `READY_FOR_REVIEW`.
+- **Acceptance**: Improves `mean_monthly_ap20` without degrading `temporal_mar_ap20`; strictly cohort-causal stats; unit tests pass.
 - **Result**:
   - _Fill in after running_
 
 ---
 
-### [T06] Feature Block `cohort_norm` — Within-Cohort Rank-Percentile & Z-Score Stabilization
+### [T06] Feature Block `cohort_norm` — Within-Cohort Rank-Percentile Stabilization (Anti-March-Shock)
 - **Status**: `TODO`
 - **Owner**: Codex
 - **Depends on**: `T05`
-- **Hypothesis**: Because `2022-04-01` experienced a strong March 2022 panic-buying & price/discount shock (`orders_30d +45%`, `mean_price +20%`, `mean_disc -10pp`), adding strictly within-`scoring_date` rank-percentiles (`pct=True`) for top drifting/RFM/session features will stabilize rankings across cohorts and improve `temporal_mar_ap20` and leaderboard transfer.
+- **Hypothesis**: Because `2022-04-01` experienced a strong March 2022 panic-buying & price/discount shock (`orders_30d +45%`, `mean_price +20%`, `mean_disc -10pp`), adding strictly within-`scoring_date` rank-percentiles (`pct=True`) for the ~12 most drifting/high-gain features will stabilize rankings across cohorts and improve `temporal_mar_ap20` and leaderboard transfer.
 - **Instructions**:
-  1. Implement `cohort_norm` cleanly — note: because `cohort_norm` normalizes columns produced by other blocks within each `scoring_date`, either:
-     - compute the ~20 core metrics inside `CohortNormFeatureBlock` directly from `ctx.baskets`/`ctx.orders` grouped by `scoring_date` (clean, self-contained, zero block-order coupling!), computing `.groupby(DATE_COL)[col].rank(pct=True)` and within-cohort z-score for: `recency_days`, `n_orders`, `orders_30d`, `orders_90d`, `orders_180d`, `orders_365d`, `spend_30d`, `spend_90d`, `spend_365d`, `decay_orders_hl30`, `decay_orders_hl90`, `decay_orders_hl180`, `decay_orders_hl365`, `mean_item_price`, `mean_discount`, `last_order_discount`, `mean_loyalty`, `last_order_loyalty`.
-     - Verify strictly that each `scoring_date` is ranked ONLY against customers with the exact same `scoring_date` (zero leakage between cohorts, identical behavior on `2022-04-01` test cohort of 25k rows!).
-  2. Run unit tests + A/B experiment on LightGBM (`fe_lgb_cohort_norm_v1`), compare `mean_monthly_ap20` AND especially `temporal_mar_ap20`!
-  3. Record Result and set Status to `READY_FOR_REVIEW`.
-- **Acceptance**: Improves or preserves `mean_monthly_ap20` AND improves `temporal_mar_ap20` (and inspect test vs OOF prediction distribution alignment!).
+  1. Create `src/features/cohort_norm.py` implementing `CohortNormFeatureBlock` (`name = "cohort_norm"`) and register in `src/features/registry.py`.
+  2. Keep it **lean (12 rank-percentile columns only — no duplicate z-scores!)**: compute directly from `ctx.baskets`/`ctx.orders` and apply `.groupby(DATE_COL)[col].rank(pct=True)` strictly within each `scoring_date` for:
+     - `recency_days`, `orders_30d`, `orders_90d`, `orders_365d`, `spend_30d`, `spend_365d`, `decay_orders_hl30`, `decay_orders_hl90`, `decay_orders_hl180`, `mean_item_price`, `mean_discount`, `mean_loyalty`.
+  3. Add unit test confirming cohort isolation (changing customer values in cohort B leaves cohort A rank-percentiles bit-for-bit identical!).
+  4. Run tests + A/B experiment (`fe_lgb_cohort_norm_v1`) on top of the best feature set from `T05`.
+  5. Also inspect OOF vs TEST prediction mean/quantiles (does `TEST` mean move closer to `OOF` mean `0.340` from `0.3461`?) and record in Result; set Status to `READY_FOR_REVIEW`.
+- **Acceptance**: Improves or preserves `mean_monthly_ap20` AND improves `temporal_mar_ap20`; zero cross-cohort leakage.
 - **Result**:
   - _Fill in after running_
 
@@ -134,4 +110,13 @@ Shared task queue for coordinating work on **Lamoda HSE Repeat Purchase 2026**.
 ### [T02] First End-to-End LightGBM Baseline & Validated Submission — `DONE`
 - `run_id`: `baseline_lgb_v1` (`111` features, `rfm,temporal,catalog`).
 - `mean_monthly_ap20 = 0.720702` (Jan `0.732852` / Feb `0.714114` / Mar `0.715139`), `temporal_mar_ap20 = 0.711895`, `p20_pooled = 0.807267`, `roc_auc = 0.846484`, `pr_auc = 0.756365`, `logloss = 0.451246`, `top20_tie_ratio = 0.0`.
-- Validated submission saved at `submissions/baseline_lgb_v1.csv` (ready for first Kaggle LB sanity upload!).
+
+### [T03] CatBoost & XGBoost Baseline Anchors + Initial Blend Check — `DONE`
+- `baseline_cat_v1`: `mean_monthly_ap20 = 0.718407`, `temporal_mar_ap20 = 0.704723`, `roc_auc = 0.845880`.
+- `baseline_xgb_v1`: `mean_monthly_ap20 = 0.720215`, `temporal_mar_ap20 = 0.710968`, `roc_auc = 0.846106`.
+- Equal-weight blends (`lgb + cat + xgb`): `prob = 0.721396`, `rank = 0.721082`, **`logit = 0.721653`** (`+0.000951` over LGB, `0.0` ties).
+
+### [T04] Feature Block `sessions_rhythm` — `DONE` (Retained for Ensemble / Pruning in `T04b`)
+- Clean, leak-free vectorized implementation (`56` features, 6/6 tests pass including post-cutoff leak test).
+- `fe_lgb_sessions_v1` (`167` features): `mean_monthly_ap20 = 0.719820` (`-0.000882`, Jan dipped `-0.0039` due to 56-feature collinearity/overfitting), BUT **Mar OOF `+0.00182` (`0.716959`)** and **`temporal_mar_ap20 = 0.713546` (`+0.001651` — new best temporal holdout!)**.
+- Top new features took #1 (`decay_sessions7_hl180`), #2 (`decay_days_hl180`), #4 (`p_alive_empirical`). Blending `0.7 * baseline_lgb_v1 + 0.3 * fe_lgb_sessions_v1` reached **`0.722442` (`+0.001740`)**. Pruning to 14 core features queued in `T04b`.

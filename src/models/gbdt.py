@@ -115,17 +115,21 @@ class LightGBMModel(BaseModel):
 
         if X_val is not None and y_val is not None:
             X_va = _prepare_categoricals(X_val, self._cat_cols)
-
-            def _feval_ap20(y_true_ev: np.ndarray, y_pred_ev: np.ndarray) -> tuple[str, float, bool]:
-                return ("ap20", ap_at_k(y_true_ev, y_pred_ev), True)
-
-            self.model.fit(
-                X_tr,
-                y_train,
-                eval_set=[(X_va, y_val)],
-                eval_metric=_feval_ap20,
-                callbacks=[lgb.early_stopping(early_stopping_rounds, verbose=False)],
-            )
+            # Early stop on smooth binary_logloss (first_metric_only=True) to avoid
+            # single-fold AP@20% early-stopping noise (+/-0.003 fold variance).
+            fit_kwargs: dict[str, Any] = {
+                "callbacks": [
+                    lgb.early_stopping(
+                        early_stopping_rounds,
+                        first_metric_only=True,
+                        verbose=False,
+                    )
+                ]
+            }
+            try:
+                self.model.fit(X_tr, y_train, eval_X=X_va, eval_y=y_val, **fit_kwargs)
+            except TypeError:
+                self.model.fit(X_tr, y_train, eval_set=[(X_va, y_val)], **fit_kwargs)
         else:
             self.model.fit(X_tr, y_train)
         return self
