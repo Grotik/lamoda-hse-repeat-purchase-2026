@@ -21,6 +21,7 @@ from src.config import (
     TARGET_COL,
     TEMPORAL_VAL_DATE,
 )
+from src.features.infold import InFoldCatalogTransformer
 from src.metrics import ap_at_k, evaluate_predictions
 from src.models.registry import create_model
 from src.submission import save_submission
@@ -79,6 +80,18 @@ def append_experiment_log(row: dict[str, Any], log_path: Path) -> None:
         writer.writerow({k: row.get(k, "") for k in LOG_COLUMNS})
 
 
+def _with_fold_features(base: pd.DataFrame, added: pd.DataFrame) -> pd.DataFrame:
+    return pd.concat([base, added.set_axis(base.index)], axis=1, verify_integrity=True)
+
+
+def _ranking_fit_kwargs(
+    model_name: str, dates: pd.Series, tr_idx: np.ndarray, va_idx: np.ndarray
+) -> dict[str, pd.Series]:
+    if model_name != "lgb_rank":
+        return {}
+    return {"scoring_dates": dates.iloc[tr_idx], "val_scoring_dates": dates.iloc[va_idx]}
+
+
 def run_experiment(
     run_id: str,
     train_df: pd.DataFrame,
@@ -97,6 +110,7 @@ def run_experiment(
     make_submission: bool = False,
     notes: str = "",
     paths: PipelinePaths = PATHS,
+    infold_catalog: InFoldCatalogTransformer | None = None,
 ) -> ExperimentResult:
     """Run 5-fold stratified cohort CV + temporal holdout, save OOF/preds, and log."""
     paths.ensure_output_dirs()
@@ -114,21 +128,36 @@ def run_experiment(
     oof_preds = np.zeros(len(train_df), dtype=np.float64)
     test_preds = np.zeros(len(test_df), dtype=np.float64)
     importances: list[pd.Series] = []
+    fold_catalog_features: dict[int, tuple[pd.DataFrame, ...]] = {}
+    feature_names = list(X_train.columns)
 
     for s in seed_list:
         for fold_idx, (tr_idx, va_idx) in enumerate(folds):
+            X_tr, X_va, X_fold_test = X_train.iloc[tr_idx], X_train.iloc[va_idx], X_te
+            if infold_catalog is not None:
+                if fold_idx not in fold_catalog_features:
+                    fold_catalog_features[fold_idx] = infold_catalog.build_fold(
+                        train_df[ID_COL].iloc[tr_idx], y_train[tr_idx],
+                        train_df[ID_COL].iloc[va_idx], test_df[ID_COL],
+                    )
+                added_tr, added_va, added_test = fold_catalog_features[fold_idx]
+                X_tr = _with_fold_features(X_tr, added_tr)
+                X_va = _with_fold_features(X_va, added_va)
+                X_fold_test = _with_fold_features(X_te, added_test)
+                feature_names = list(X_tr.columns)
             model = create_model(model_name, params=model_params, seed=s + fold_idx)
             model.fit(
-                X_train.iloc[tr_idx],
+                X_tr,
                 y_train[tr_idx],
-                X_val=X_train.iloc[va_idx],
+                X_val=X_va,
                 y_val=y_train[va_idx],
                 cat_cols=cat_cols,
+                **_ranking_fit_kwargs(model_name, dates_train, tr_idx, va_idx),
             )
-            oof_preds[va_idx] += model.predict_proba(X_train.iloc[va_idx]) / len(seed_list)
-            test_preds += model.predict_proba(X_te) / (n_splits * len(seed_list))
+            oof_preds[va_idx] += model.predict_proba(X_va) / len(seed_list)
+            test_preds += model.predict_proba(X_fold_test) / (n_splits * len(seed_list))
 
-            imp = model.get_feature_importance(list(X_train.columns))
+            imp = model.get_feature_importance(feature_names)
             if imp is not None:
                 importances.append(imp)
 
@@ -141,16 +170,24 @@ def run_experiment(
             train_df, val_date=temporal_val_date
         )
         t_preds = np.zeros(len(va_t_idx), dtype=np.float64)
+        X_tr, X_va = X_train.iloc[tr_t_idx], X_train.iloc[va_t_idx]
+        if infold_catalog is not None:
+            added_tr, added_va = infold_catalog.build_fold(
+                train_df[ID_COL].iloc[tr_t_idx], y_train[tr_t_idx], train_df[ID_COL].iloc[va_t_idx]
+            )
+            X_tr = _with_fold_features(X_tr, added_tr)
+            X_va = _with_fold_features(X_va, added_va)
         for s in seed_list:
             t_model = create_model(model_name, params=model_params, seed=s)
             t_model.fit(
-                X_train.iloc[tr_t_idx],
+                X_tr,
                 y_train[tr_t_idx],
-                X_val=X_train.iloc[va_t_idx],
+                X_val=X_va,
                 y_val=y_train[va_t_idx],
                 cat_cols=cat_cols,
+                **_ranking_fit_kwargs(model_name, dates_train, tr_t_idx, va_t_idx),
             )
-            t_preds += t_model.predict_proba(X_train.iloc[va_t_idx]) / len(seed_list)
+            t_preds += t_model.predict_proba(X_va) / len(seed_list)
         temporal_mar_ap20 = ap_at_k(y_train[va_t_idx], t_preds)
 
     # 3. Save OOF and test predictions for ensembling
@@ -168,8 +205,8 @@ def run_experiment(
         "timestamp": datetime.now().isoformat(timespec="seconds"),
         "run_id": run_id,
         "model": model_name,
-        "feature_blocks": ",".join(feature_blocks or []),
-        "n_features": int(X_train.shape[1]),
+        "feature_blocks": ",".join([*(feature_blocks or []), *(["infold_catalog"] if infold_catalog else [])]),
+        "n_features": len(feature_names),
         "mean_monthly_ap20": round(cv_metrics["mean_monthly_ap20"], 6),
         "jan_ap20": round(per_date.get("2022-01-01", float("nan")), 6)
         if "2022-01-01" in per_date

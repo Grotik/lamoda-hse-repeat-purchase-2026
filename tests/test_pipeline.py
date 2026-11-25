@@ -8,12 +8,16 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from sklearn.model_selection import StratifiedKFold
 
 from src.config import PipelinePaths
 from src.data import prepare_customer_orders
 from src.experiment import run_experiment
+from src.features.infold import InFoldCatalogTransformer
 from src.features.registry import build_feature_matrix
 from src.metrics import ap_at_k, evaluate_predictions, top_k_tie_ratio
+from src.models.gbdt import _cohort_query_order
+from src.models.registry import create_model
 from src.submission import validate_submission
 
 
@@ -370,6 +374,12 @@ class TestCatalogDeep(unittest.TestCase):
             columns=["customer_id", "order_id", "order_date", "product_id"],
         ).assign(paid_price=10.0, discount_percent=0.0, loyalty_percent=0.0)
 
+    def test_numeric_block_contains_only_the_thirteen_catalog_statistics(self) -> None:
+        full, _ = build_feature_matrix(self.targets, self.orders, self.products, block_names=["catalog_deep"])
+        numeric, _ = build_feature_matrix(self.targets, self.orders, self.products, block_names=["catalog_deep_num"])
+        self.assertEqual(numeric.shape, (len(self.targets), 13))
+        pd.testing.assert_frame_equal(numeric, full.select_dtypes("number"), check_exact=True)
+
     def test_catalog_history_and_popularity_are_cohort_local(self) -> None:
         blocks = ["catalog_deep"]
         result, _ = build_feature_matrix(self.targets, self.orders, self.products, block_names=blocks)
@@ -439,6 +449,99 @@ class TestCatalogDeep(unittest.TestCase):
         for column, value in categories.items():
             self.assertIsInstance(values[column].dtype, pd.CategoricalDtype)
             self.assertEqual(values.loc[1, column], value)
+
+
+class TestInFoldCatalog(unittest.TestCase):
+    def test_catalog_target_encoding_and_embeddings_respect_split_boundaries(self) -> None:
+        targets = pd.DataFrame({
+            "customer_id": np.arange(24),
+            "scoring_date": ["2022-01-01"] * 10 + ["2022-02-01"] * 10 + ["2022-01-01"] * 4,
+            "target": np.arange(24) % 2,
+        })
+        products = pd.DataFrame({
+            "product_id": [0, 1, 2],
+            "brand": ["brand one", "brand two", "unseen brand"],
+            "category2": ["category one", "category two", "unseen category"],
+        })
+        items = pd.DataFrame({
+            "customer_id": np.arange(24),
+            "order_id": np.arange(24),
+            "order_date": "2021-12-10",
+            "product_id": [*([0, 1] * 10), 0, 2, 1, 2],
+            "paid_price": 10.0,
+            "discount_percent": 0.0,
+            "loyalty_percent": 0.0,
+        })
+        train, valid, test = targets.iloc[:20], targets.iloc[20:22], targets.iloc[22:]
+        labels = train["target"].to_numpy()
+        transformer = InFoldCatalogTransformer(targets, items, products)
+        tr, va, te = transformer.build_fold(train.customer_id, labels, valid.customer_id, test.customer_id)
+        for frame, split in ((tr, train), (va, valid), (te, test)):
+            self.assertEqual(frame.shape, (len(split), 32))
+            pd.testing.assert_index_equal(frame.index, pd.Index(split.customer_id))
+            self.assertTrue(np.isfinite(frame.to_numpy()).all())
+        self.assertEqual(tr.filter(like="svd_category2_").shape[1], 12)
+        self.assertEqual(tr.filter(like="svd_brand_").shape[1], 16)
+        self.assertTrue((va.loc[21].filter(like="svd_") == 0).all())
+        self.assertTrue((va.loc[21].filter(like="te_") == labels.mean()).all())
+        self.assertGreater(np.abs(va.loc[20].filter(like="svd_")).sum(), 0)
+
+        splitter = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+        for fit_idx, held_idx in splitter.split(labels, labels):
+            for row in held_idx:
+                same_token = labels[fit_idx] == labels[row]
+                y_cat = labels[fit_idx][same_token]
+                expected = (y_cat.sum() + 50 * labels[fit_idx].mean()) / (len(y_cat) + 50)
+                self.assertAlmostEqual(float(tr.loc[row, "te_top1_brand"]), expected)
+
+        held_targets = targets.copy()
+        held_targets.loc[20:, "target"] = 1 - held_targets.loc[20:, "target"]
+        changed_targets = InFoldCatalogTransformer(held_targets, items, products)
+        for before, after in zip((tr, va, te), changed_targets.build_fold(
+            train.customer_id, labels, valid.customer_id, test.customer_id
+        )):
+            pd.testing.assert_frame_equal(before, after, check_exact=True)
+
+        # Later training orders cannot influence the shared SVD basis used for January.
+        later = items.iloc[10:20].assign(order_date="2022-01-10", order_id=np.arange(30, 40), product_id=2)
+        extra = InFoldCatalogTransformer(targets, pd.concat([items, later], ignore_index=True), products)
+        _, changed_va = extra.build_fold(train.customer_id, labels, valid.customer_id)
+        pd.testing.assert_frame_equal(
+            va.filter(like="svd_"), changed_va.filter(like="svd_"), check_exact=True
+        )
+
+
+class TestLightGBMRank(unittest.TestCase):
+    def test_ranker_uses_cohort_pure_queries_and_finite_scores(self) -> None:
+        rng = np.random.default_rng(11)
+        dates = pd.Series(["2022-01-01"] * 700 + ["2022-02-01"] * 1100)
+        dates = dates.iloc[rng.permutation(len(dates))].reset_index(drop=True)
+        order, groups = _cohort_query_order(dates, seed=42)
+        self.assertEqual(groups, [700, 500, 600])
+        np.testing.assert_array_equal(np.sort(order), np.arange(len(dates)))
+        for query in np.split(order, np.cumsum(groups)[:-1]):
+            self.assertEqual(dates.iloc[query].nunique(), 1)
+        np.testing.assert_array_equal(order, _cohort_query_order(dates, seed=42)[0])
+        self.assertFalse(np.array_equal(order, _cohort_query_order(dates, seed=1024)[0]))
+
+        features = pd.DataFrame(rng.standard_normal((len(dates), 3)), columns=["rfm_a", "rfm_b", "rfm_c"])
+        target = (features["rfm_a"] + 0.5 * rng.standard_normal(len(dates)) > 0).to_numpy(dtype=np.int64)
+        validation = rng.permutation(len(dates))[:200]
+        training = np.setdiff1d(np.arange(len(dates)), validation)
+        model = create_model("lgb_rank", {
+            "n_jobs": 2, "n_estimators": 16, "early_stopping_rounds": 4,
+            "colsample_bytree": 1.0, "min_child_samples": 10, "reg_alpha": 0.0,
+        })
+        model.fit(
+            features.iloc[training], target[training], features.iloc[validation], target[validation],
+            scoring_dates=dates.iloc[training], val_scoring_dates=dates.iloc[validation],
+        )
+        scores = model.predict_proba(features.iloc[validation])
+        self.assertEqual(scores.shape, (len(validation),))
+        self.assertEqual(scores.dtype, np.float64)
+        self.assertTrue(np.isfinite(scores).all() and ((0.0 < scores) & (scores < 1.0)).all())
+        self.assertGreater(scores.std(), 0.0)
+        self.assertIn("ndcg@100", model.model.evals_result_["valid_0"])
 
 
 class TestEndToEndSmoke(unittest.TestCase):

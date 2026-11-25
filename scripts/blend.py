@@ -1,4 +1,4 @@
-"""Blend saved OOF and test predictions (probability, rank, or logit space)."""
+"""Blend saved OOF and test predictions (prob, rank, logit, or cal_logit space)."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 from scipy.special import expit, logit
 from scipy.stats import rankdata
+from sklearn.linear_model import LogisticRegression
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
@@ -42,6 +43,25 @@ def _transform_per_cohort(
     return out
 
 
+def _platt_calibrate_lomo(
+    oof: np.ndarray, pred: np.ndarray, y: np.ndarray, dates: pd.Series
+) -> tuple[np.ndarray, np.ndarray]:
+    """Map raw scores/probabilities into calibrated log-odds using LOMO on OOF."""
+    oof_l = logit(np.clip(oof, 1e-6, 1.0 - 1e-6))
+    pred_l = logit(np.clip(pred, 1e-6, 1.0 - 1e-6))
+
+    cal_oof = np.zeros_like(oof_l)
+    for dt in dates.unique():
+        va = (dates == dt).to_numpy()
+        tr = ~va
+        lr = LogisticRegression(C=1e4).fit(oof_l[tr, None], y[tr])
+        cal_oof[va] = lr.decision_function(oof_l[va, None])
+
+    lr_full = LogisticRegression(C=1e4).fit(oof_l[:, None], y)
+    cal_pred = lr_full.decision_function(pred_l[:, None])
+    return cal_oof, cal_pred
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Blend saved OOF/test predictions.")
     parser.add_argument(
@@ -57,8 +77,8 @@ def main() -> None:
     parser.add_argument(
         "--mode",
         default="prob",
-        choices=("prob", "rank", "logit"),
-        help="Blending space.",
+        choices=("prob", "rank", "logit", "cal_logit"),
+        help="Blending space (`cal_logit` Platt-calibrates each model into log-odds — ideal for mixing rankers + logloss models).",
     )
     parser.add_argument("--name", default="blend", help="Output submission name.")
     parser.add_argument("--submit", action="store_true", help="Write submission CSV.")
@@ -87,10 +107,15 @@ def main() -> None:
         pred = np.load(PATHS.preds_dir / f"{run_id}.npy")
         m = evaluate_predictions(y_train, oof, scoring_dates=dates_train)
         print(f"  {run_id:30s} w={w:.3f} | mean_monthly_ap20={m['mean_monthly_ap20']:.6f}")
-        oof_blend += w * _transform_per_cohort(oof, dates_train, args.mode)
-        test_blend += w * _transform(pred, args.mode)
+        if args.mode == "cal_logit":
+            c_oof, c_pred = _platt_calibrate_lomo(oof, pred, y_train, dates_train)
+            oof_blend += w * c_oof
+            test_blend += w * c_pred
+        else:
+            oof_blend += w * _transform_per_cohort(oof, dates_train, args.mode)
+            test_blend += w * _transform(pred, args.mode)
 
-    if args.mode == "logit":
+    if args.mode in ("logit", "cal_logit"):
         oof_blend = expit(oof_blend)
         test_blend = expit(test_blend)
 
@@ -100,7 +125,11 @@ def main() -> None:
     print(f"mean_monthly_ap20: {bm['mean_monthly_ap20']:.6f}")
     print(f"per_date_ap20:     {bm['per_date_ap20']}")
     print(f"ap20_pooled:       {bm['ap20_pooled']:.6f}")
+    print(f"p20_pooled:        {bm['p20_pooled']:.6f}")
     print(f"roc_auc:           {bm['roc_auc']:.6f}")
+    print(f"pr_auc:            {bm['pr_auc']:.6f}")
+    if "logloss" in bm:
+        print(f"logloss:           {bm['logloss']:.6f}")
 
     if args.submit:
         out_path = PATHS.submissions_dir / f"{args.name}.csv"

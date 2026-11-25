@@ -5,12 +5,13 @@ from __future__ import annotations
 from typing import Any
 
 from src.models.base import BaseModel
-from src.models.gbdt import CatBoostModel, HistGBDTModel, LightGBMModel, XGBoostModel
+from src.models.gbdt import CatBoostModel, HistGBDTModel, LightGBMModel, LightGBMRankModel, XGBoostModel
 
 
 MODEL_REGISTRY: dict[str, type[BaseModel]] = {
     "histgbdt": HistGBDTModel,
     "lightgbm": LightGBMModel,
+    "lgb_rank": LightGBMRankModel,
     "catboost": CatBoostModel,
     "xgboost": XGBoostModel,
 }

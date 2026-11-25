@@ -9,7 +9,7 @@ from src.config import DATE_COL, ID_COL
 from src.features.base import FeatureContext
 
 
-def _item_mode(items: pd.DataFrame, column: str) -> pd.Series:
+def most_frequent_item_value(items: pd.DataFrame, column: str) -> pd.Series:
     """Most frequent nonmissing item value, with lexical ties."""
     counts = (
         items.groupby([ID_COL, items[column].astype("string")], sort=False)
@@ -19,8 +19,15 @@ def _item_mode(items: pd.DataFrame, column: str) -> pd.Series:
     return modes.drop_duplicates(ID_COL).set_index(ID_COL)[column]
 
 
+def last_basket_item_mask(orders: pd.DataFrame, baskets: pd.DataFrame) -> pd.Series:
+    """Select items from the final basket in the shared chronological order."""
+    last_order_id = baskets.groupby(ID_COL, sort=False)["order_id"].last()
+    return orders["order_id"].eq(orders[ID_COL].map(last_order_id))
+
+
 class CatalogDeepFeatureBlock:
     name = "catalog_deep"
+    include_categories = True
 
     def build(self, ctx: FeatureContext) -> pd.DataFrame:
         orders, baskets = ctx.orders, ctx.baskets
@@ -47,9 +54,7 @@ class CatalogDeepFeatureBlock:
         item_p0 = orders[DATE_COL].map(priors["p0"])
         item_g0 = orders[DATE_COL].map(priors["g0"])
 
-        # The basket builder sorts by customer, order date, and order ID.
-        last_order_id = baskets.groupby(ID_COL, sort=False)["order_id"].last()
-        in_last_order = orders["order_id"].eq(orders[ID_COL].map(last_order_id))
+        in_last_order = last_basket_item_mask(orders, baskets)
         last_items = orders.loc[in_last_order]
         for key, prefix, strength in (("category2", "cat2", 30.0), ("brand", "brand", 50.0)):
             cohort_key = [DATE_COL, key]
@@ -91,8 +96,14 @@ class CatalogDeepFeatureBlock:
                 feats["brand_momentum_60d_last_order"] = by_last_order["momentum_60d"].mean()
 
         feats = feats.astype(np.float32)
-        for key in ("brand", "category2"):
-            feats[f"top1_{key}"] = _item_mode(orders, key).astype("category")
-        for key in ("brand", "category2", "category", "gender_product"):
-            feats[f"last_{key}"] = _item_mode(last_items, key).astype("category")
+        if self.include_categories:
+            for key in ("brand", "category2"):
+                feats[f"top1_{key}"] = most_frequent_item_value(orders, key).astype("category")
+            for key in ("brand", "category2", "category", "gender_product"):
+                feats[f"last_{key}"] = most_frequent_item_value(last_items, key).astype("category")
         return feats
+
+
+class CatalogDeepNumericFeatureBlock(CatalogDeepFeatureBlock):
+    name = "catalog_deep_num"
+    include_categories = False

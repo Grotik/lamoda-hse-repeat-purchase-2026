@@ -7,6 +7,8 @@ import json
 import sys
 from pathlib import Path
 
+import pandas as pd
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
@@ -14,6 +16,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from src.config import N_FOLDS, PATHS, RANDOM_SEED
 from src.data import load_raw_data
 from src.experiment import run_experiment
+from src.features.infold import InFoldCatalogTransformer
 from src.features.registry import build_feature_matrix, list_feature_blocks
 from src.models.registry import list_models
 
@@ -55,6 +58,10 @@ def parse_args() -> argparse.Namespace:
         "--skip-temporal",
         action="store_true",
         help="Skip March temporal holdout check.",
+    )
+    parser.add_argument(
+        "--infold-catalog", action="store_true",
+        help="Add fold-local smoothed target encoding and catalog TF-IDF/SVD features.",
     )
     parser.add_argument(
         "--submit",
@@ -101,6 +108,11 @@ def main() -> None:
         if args.seeds
         else None
     )
+    infold_catalog = None
+    if args.infold_catalog:
+        infold_catalog = InFoldCatalogTransformer(
+            pd.concat([ds.train, ds.test], ignore_index=True), ds.orders, ds.products
+        )
 
     print(f"[3/3] Running {args.folds}-fold CV + temporal check with model={args.model} (seeds={seed_list or [args.seed]}) ...")
     res = run_experiment(
@@ -120,6 +132,7 @@ def main() -> None:
         make_submission=args.submit,
         notes=args.notes,
         paths=PATHS,
+        infold_catalog=infold_catalog,
     )
 
     print("\n=== RESULTS ===")

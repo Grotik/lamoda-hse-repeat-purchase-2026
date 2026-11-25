@@ -12,102 +12,91 @@ Shared task queue for coordinating work on **Lamoda HSE Repeat Purchase 2026**.
 ---
 
 ## Architect Insights & Current Best Benchmarks
-- **Best Single Model**: `fe_lgb_ms3_cohort_norm_v1` — **`mean_monthly_ap20 = 0.721818`**, `ap20_pooled = 0.722649`, `p20_pooled = 0.807533` (and cut `TEST - OOF` mean shift nearly in half: `+0.00565 -> +0.00315`!).
-- **Best Calibrated Single Model**: `lgb_ms3_pricing_v1` — `mean_monthly_ap20 = 0.721563`, **`PR-AUC = 0.758135`**, **`ROC-AUC = 0.847418`**, **`logloss = 0.449951`**.
-- **Current Best Validated Ensemble (`submissions/blend_v1_07231.csv`)**: 5-model diverse logit blend (`lgb_ms3_pricing_v1` 0.30 + `fe_lgb_ms3_cohort_norm_v1` 0.25 + `fe_lgb_sessions_v1` 0.15 + `fe_cat_ms3_catalog_deep_v1` 0.15 + `baseline_xgb_v1` 0.15):
-  - **`mean_monthly_ap20 = 0.723082`** (**`+0.002380`** over baseline!), `PR-AUC = 0.758471`, `logloss = 0.449821`.
-- **CRITICAL DIAGNOSIS from T07 (`catalog_deep`)**:
-  - LightGBM crashed (`0.72156 -> 0.69300`) **ONLY because of raw 4,505-cardinality `last_brand`/`top1_brand` native categoricals** (LightGBM Fisher splits memorized brands with default `cat_smooth=10`).
-  - Architect verified on **numeric-only `catalog_deep` (13 numeric cols, dropping the 6 categoricals)** with 1-seed LightGBM: `AUC` improved (`0.847012 -> 0.847087`), `logloss` improved (`0.450509 -> 0.450461`), and **`temporal_mar_ap20` jumped `+0.002216` (`0.708596 -> 0.710812`)**!
-  - Meanwhile CatBoost (Ordered Target Statistics) gained `+0.000591 PR-AUC` and `-0.000144 logloss` WITH the categoricals.
-  - **Rule**: Use `catalog_deep_num` (13 numeric cols) for LightGBM/XGBoost, and keep `catalog_deep` (with native categoricals) exclusively for CatBoost!
+- **MAJOR BREAKTHROUGH from T09 (`rank_lgb_ms3_v1` + `tuned_lgb_ms3_v1`)**:
+  - `tuned_lgb_ms3_v1` set a new single-model record: **`mean_monthly_ap20 = 0.722093`** (`+0.000530` over `lgb_ms3_pricing_v1`), `ap20_pooled = 0.722800`, `temporal_mar_ap20 = 0.710838`.
+  - **`rank_lgb_ms3_v1` (`lambdarank`, `NDCG@100` on 500-row cohort queries)** has logit correlation **`0.9202`** with binary GBDTs (vs `0.992–0.999` among binary GBDTs!).
+  - When Platt-calibrated into log-odds (`scripts/blend.py --mode cal_logit`) and blended at `w=0.20` with our calibrated probability models, **EVERY SINGLE MONTH jumped simultaneously**:
+    - **`mean_monthly_ap20 = 0.725238`** (**`+0.004536` over baseline `0.720702`!**)
+    - Jan `0.73817`, Feb `0.72035`, Mar `0.71720`, `ap20_pooled = 0.724995`, `P@20% = 0.8072`, `PR-AUC = 0.758644`!
+  - Validated submission saved at `submissions/blend_v2_07252.csv`.
+- **Pipeline Upgrades Applied by Architect**:
+  - `scripts/blend.py`: added `--mode cal_logit` (leave-one-month-out Platt calibration for OOF + full-train Platt calibration for test) so ranking margins and binary log-odds blend cleanly.
+  - `src/models/gbdt.py`: switched `XGBoostModel` default `eval_metric` from `"aucpr"` to smooth `"logloss"` (matching LightGBM early-stopping fix).
 
 ---
 
 ## Active Queue
 
-### [T08] `catalog_deep_num` + Leakage-Safe In-Fold TF-IDF/SVD & Smoothed Target Encoding
+### [T10] Multi-Family Top-20% Rankers (`rank_xendcg`, `xgb_rank`, `cat_rank`) + Strong Feature-Diverse GBDTs
 - **Status**: `TODO`
 - **Owner**: Codex
-- **Depends on**: `T07` (`DONE`)
+- **Depends on**: `T09` (`DONE`)
 - **Hypothesis**:
-  1. Registering `catalog_deep_num` (13 numeric columns from `CatalogDeepFeatureBlock`, without the 6 high-cardinality categoricals) will capture `brand`/`category2` repeat-propensity & momentum cleanly inside LightGBM and XGBoost.
-  2. Adding **strictly in-fold** customer × (`brand`, `category2`) TF-IDF + TruncatedSVD embeddings (`16` dims `category2` + `16` dims `brand`) and **in-fold out-of-fold smoothed Target Encoding** (for `top1_brand`, `last_brand`, `top1_category2`, `last_category2`) will inject rich catalog identity into LightGBM/XGBoost WITHOUT native-categorical brand memorization!
+  1. Our single `lambdarank` model (`rank_lgb_ms3_v1`) alone jumped the ensemble by **`+0.0018`** (`0.72346 -> 0.72524`) because ranking losses directly focus tree splits on top-20% ordering. Building a **3-family Top-20% Ranking suite** (`LightGBM rank_xendcg`, `XGBoost rank:ndcg`, `CatBoost YetiRank/QuerySoftMax`) will sharpen the top-20% engine across diverse tree architectures and push ensemble CV past **`0.726–0.727+`**!
+  2. Re-running 3-seed regularized XGBoost with the fixed smooth `logloss` early stopping (`tuned_xgb_ms3_v2`) and a combined-feature regularized LightGBM (`rfm,temporal,catalog,pricing_category,sessions_core,cohort_norm`) will strengthen the calibrated probability backbone too.
 - **Instructions**:
-  1. **Add `catalog_deep_num` block**:
-     - In `src/features/catalog_deep.py`, add `CatalogDeepNumericFeatureBlock(CatalogDeepFeatureBlock)` (`name = "catalog_deep_num"`) returning ONLY the 13 numeric columns (excluding `top1_*` and `last_*` categoricals). Register `"catalog_deep_num"` in `FEATURE_REGISTRY`.
-  2. **Add clean, leakage-safe in-fold feature module `src/features/infold.py`**:
-     - Implement an optional `fold_feature_builder` / `InFoldCatalogTransformer` that fits strictly on `(tr_idx)` and transforms `(tr_idx, va_idx, test)` inside EACH CV fold AND inside the March temporal holdout in `src/experiment.py`:
-       - **A. In-Fold Smoothed Target Encoding** (4 columns: `te_top1_brand`, `te_last_brand`, `te_top1_category2`, `te_last_category2`):
-         - On `tr_idx`: compute out-of-fold smoothed TE using an **inner 5-fold StratifiedKFold** (smoothing `m=50.0` for brand, `m=30.0` for category2) so training rows NEVER see their own target!
-         - On `va_idx` and `test`: map full `tr_idx` smoothed TE lookup (unseen values -> `tr_idx` global prior).
-       - **B. Customer × `category2` & Customer × `brand` TF-IDF + TruncatedSVD** (`12` dims for `category2`, `16` dims for `brand`, `random_state=42`):
-         - Build customer token documents from pre-cutoff `ctx.orders` (strictly `order_date <= cutoff_date`, one token per item; optionally weight recent items or use standard `sublinear_tf=True, min_df=5`).
-         - Fit `TfidfVectorizer` + `TruncatedSVD` **strictly on `tr_idx` customers** inside each fold (and inside temporal holdout on Jan+Feb customers!) and `.transform()` `va_idx` and `test` customers — guarantees identical SVD basis between train/val/test AND zero validation/test leakage!
-     - Wire an optional CLI flag `--infold-catalog` into `scripts/run_experiment.py` and `src/experiment.py` (default `False` so all existing commands stay 100% backward compatible!).
-  3. **Unit tests in `tests/test_pipeline.py`**:
-     - Verify `catalog_deep_num` has exactly 13 numeric columns and 0 categorical columns.
-     - Verify `InFoldCatalogTransformer` has zero target leakage (changing validation targets does NOT change validation/test TE features; SVD outputs finite aligned columns of exact expected shape).
-  4. **Run 3-seed A/B experiments** (`--seeds 42,1024,2026 --use-cache`):
-     - Step A (`catalog_deep_num` alone):
+  1. **Add two new cohort-pure ranking wrappers in `src/models/gbdt.py`** and register in `src/models/registry.py` (reusing `_cohort_query_order` from `LightGBMRankModel`, updating `_ranking_fit_kwargs` in `src/experiment.py` to support all ranking models `{"lgb_rank", "xgb_rank", "cat_rank"}`):
+     - **`XGBRankModel` (`name = "xgb_rank"`)**:
+       - Uses `xgb.XGBRanker(objective="rank:ndcg", eval_metric="ndcg@100", tree_method="hist", learning_rate=0.02, max_depth=5, min_child_weight=40, subsample=0.8, colsample_bytree=0.5, reg_alpha=2.0, reg_lambda=10.0, n_estimators=2500, early_stopping_rounds=100, random_state=self.seed, n_jobs=-1)`.
+       - Fits on cohort-pure 500-row queries (`group=groups`, `eval_group=[val_groups]`).
+       - `predict_proba(X)`: `np.clip(expit(raw_margins), ...)` finite in `(0, 1)`.
+     - **`CatBoostRankModel` (`name = "cat_rank"`)**:
+       - Uses `CatBoostRanker(loss_function="QuerySoftMax", eval_metric="NDCG:top=100", iterations=2500, learning_rate=0.04, depth=6, l2_leaf_reg=8.0, random_seed=self.seed, early_stopping_rounds=120, verbose=False, thread_count=-1)`.
+       - Builds integer `group_id` arrays from `_cohort_query_order` (each 500-customer cohort-pure query gets a unique `group_id`; pass `Pool(X_tr, y_tr, group_id=tr_gid, cat_features=...)` and `eval_set=Pool(X_va, y_va, group_id=va_gid, cat_features=...)`).
+       - `predict_proba(X)`: `np.clip(expit(raw_margins), ...)` finite in `(0, 1)`.
+     - Also allow `LightGBMRankModel` to accept custom `query_size` (default `500`) and `eval_at` (default `[100]`) via `self.params` so we can run `rank_xendcg` with `query_size=1000, lambdarank_truncation_level=200, eval_at=[200]`!
+  2. **Add unit tests in `tests/test_pipeline.py`** confirming `xgb_rank` and `cat_rank` train cleanly on synthetic multi-cohort data with cohort-pure queries and output finite `(0, 1)` scores. Run `.\.venv\Scripts\python.exe -m unittest discover -s tests -v`.
+  3. **Run the 5 high-value experiments** (all with `--use-cache`):
+     - **A. `rank_lgb_xendcg_ms3_v1`** (LightGBM `rank_xendcg`, 3 seeds, `query_size=1000`, `eval_at=[200]`, on `rfm,temporal,catalog,pricing_category,sessions_core,cohort_norm`):
        ```powershell
-       .\.venv\Scripts\python.exe scripts/run_experiment.py --name fe_lgb_ms3_catnum_v1 --model lightgbm --features rfm,temporal,catalog,pricing_category,catalog_deep_num --seeds 42,1024,2026 --use-cache --notes "add 13-col numeric catalog_deep_num"
+       .\.venv\Scripts\python.exe scripts/run_experiment.py --name rank_lgb_xendcg_ms3_v1 --model lgb_rank --features rfm,temporal,catalog,pricing_category,sessions_core,cohort_norm --seeds 42,1024,2026 --params '{"objective":"rank_xendcg","query_size":1000,"eval_at":[200],"lambdarank_truncation_level":200,"learning_rate":0.02,"num_leaves":31,"min_child_samples":80,"colsample_bytree":0.5,"reg_alpha":2.0,"reg_lambda":10.0}' --use-cache --notes "LightGBM rank_xendcg 1000-row cohort queries on enriched stack"
        ```
-     - Step B (`catalog_deep_num` + `--infold-catalog` TF-IDF/SVD + OOF TE):
+     - **B. `rank_xgb_ndcg_ms3_v1`** (XGBoost `rank:ndcg`, 3 seeds, on `rfm,temporal,catalog,pricing_category,sessions_core,cohort_norm`):
        ```powershell
-       .\.venv\Scripts\python.exe scripts/run_experiment.py --name fe_lgb_ms3_infold_v1 --model lightgbm --features rfm,temporal,catalog,pricing_category,catalog_deep_num --infold-catalog --seeds 42,1024,2026 --use-cache --notes "add in-fold SVD (cat2+brand) and OOF smoothed TE"
+       .\.venv\Scripts\python.exe scripts/run_experiment.py --name rank_xgb_ndcg_ms3_v1 --model xgb_rank --features rfm,temporal,catalog,pricing_category,sessions_core,cohort_norm --seeds 42,1024,2026 --use-cache --notes "XGBoost rank:ndcg 500-row cohort queries"
        ```
-     - Step C (also check adding `cohort_norm` if Step B beats `lgb_ms3_pricing_v1`!):
+     - **C. `rank_cat_qsm_v1`** (CatBoost `QuerySoftMax`, seed `42` — or 3 seeds if fast `<3 min` per seed — on `rfm,temporal,catalog,pricing_category,sessions_core,cohort_norm`):
        ```powershell
-       .\.venv\Scripts\python.exe scripts/run_experiment.py --name fe_lgb_ms3_full_v1 --model lightgbm --features rfm,temporal,catalog,pricing_category,cohort_norm,catalog_deep_num --infold-catalog --seeds 42,1024,2026 --use-cache --notes "full winning feature stack + in-fold SVD/TE"
+       .\.venv\Scripts\python.exe scripts/run_experiment.py --name rank_cat_qsm_v1 --model cat_rank --features rfm,temporal,catalog,pricing_category,sessions_core,cohort_norm --seed 42 --use-cache --notes "CatBoost QuerySoftMax cohort ranker"
        ```
-  5. Record exact metrics, deltas vs `lgb_ms3_pricing_v1` (`0.721563` CV / `0.710763` temporal_mar / `0.758135` PR-AUC / `0.449951` logloss), and top new features in Result below; set Status to `READY_FOR_REVIEW`.
-- **Acceptance**: All tests pass, zero leakage in SVD/TE, clear A/B table across all 4 metrics (`mean_monthly_ap20`, `temporal_mar_ap20`, `pr_auc`, `logloss`).
+     - **D. `tuned_xgb_ms3_v2`** (3-seed XGBoost with fixed smooth `logloss` ES on `rfm,temporal,catalog,pricing_category,cohort_norm`):
+       ```powershell
+       .\.venv\Scripts\python.exe scripts/run_experiment.py --name tuned_xgb_ms3_v2 --model xgboost --features rfm,temporal,catalog,pricing_category,cohort_norm --seeds 42,1024,2026 --params '{"learning_rate":0.02,"max_depth":5,"min_child_weight":40,"colsample_bytree":0.5,"subsample":0.8,"reg_alpha":2.0,"reg_lambda":10.0,"n_estimators":3500}' --use-cache --notes "3-seed XGBoost with smooth logloss ES"
+       ```
+     - **E. `tuned_lgb_ms3_combo_v1`** (3-seed regularized LightGBM on `rfm,temporal,catalog,pricing_category,sessions_core,cohort_norm,catalog_deep_num` — combining all winning numeric blocks):
+       ```powershell
+       .\.venv\Scripts\python.exe scripts/run_experiment.py --name tuned_lgb_ms3_combo_v1 --model lightgbm --features rfm,temporal,catalog,pricing_category,sessions_core,cohort_norm,catalog_deep_num --seeds 42,1024,2026 --params '{"learning_rate":0.02,"num_leaves":31,"min_child_samples":100,"colsample_bytree":0.45,"subsample":0.8,"reg_alpha":2.0,"reg_lambda":10.0,"n_estimators":3500}' --use-cache --notes "3-seed regularized LGB on full winning numeric combo"
+       ```
+  4. Evaluate a `cal_logit` blend via `scripts/blend.py --mode cal_logit` combining the best probability models (`tuned_lgb_ms3_v1`, `tuned_lgb_ms3_combo_v1`, `lgb_ms3_pricing_v1`, `fe_lgb_ms3_cohort_norm_v1`, `fe_lgb_sessions_core_v1`, `tuned_xgb_ms3_v2`, `fe_cat_ms3_catalog_deep_v1`) + the new rankers (`rank_lgb_ms3_v1`, `rank_lgb_xendcg_ms3_v1`, `rank_xgb_ndcg_ms3_v1`, `rank_cat_qsm_v1`).
+  5. Record all metrics and blend OOF in Result below; set Status to `READY_FOR_REVIEW`.
+- **Acceptance**: Unit tests pass, all 5 runs logged with OOF/preds saved, `cal_logit` ensemble beats `0.725238`.
 - **Result**:
   - _Fill in after running_
 
 ---
 
-### [T09] AP@20%-Focused Learning-to-Rank (`lambdarank`) + Tuned Regularized LightGBM & XGBoost Diversity
+### [T11] Non-Tree Diversity: Regularized Neural MLP / Sequence Model + Final Nested-CV Meta-Ensemble
 - **Status**: `TODO`
 - **Owner**: Codex
-- **Depends on**: `T08`
-- **Hypothesis**:
-  1. Every model so far optimizes global `binary_logloss` across all 100% of customers, whereas competition scoring depends strictly on the **top 20%**. A `LightGBMRankModel` (`lambdarank` with cohort-pure mini-queries of `500` customers and `lambdarank_truncation_level=100` = exact top 20%!) optimizes top-20% ranking directly and adds high diversity to `logloss` ensembles.
-  2. Tuning LightGBM regularization (`colsample_bytree=0.5`, `min_child_samples=100`, `learning_rate=0.02`, `num_leaves=31` + an `extra_trees=True` variant) and running 3-seed XGBoost (`max_depth=5`, `colsample_bytree=0.5`, `min_child_weight=50`, `lr=0.02`) on our winning `T08` feature stack should lift both single-model CV and multi-family ensemble CV well past `0.724+`.
-- **Instructions**:
-  1. **Add `LightGBMRankModel` (`name = "lgb_rank"`) in `src/models/gbdt.py`** and register in `src/models/registry.py`:
-     - Pass cohort dates (`scoring_date`) into `fit()` optionally (or keep a clean optional `groups` / `scoring_dates` parameter in `BaseModel.fit` / `run_experiment` with default `None` so all existing models remain backward compatible!).
-     - Inside `LightGBMRankModel.fit`: group training rows strictly within the SAME `scoring_date` (NEVER mix cohorts in one query!), shuffle within each cohort with `self.seed`, and partition into mini-queries of size `~500` (last chunk merged if `< 250`). Do the same for `X_val` (or evaluate per-cohort groups).
-     - Use `lgb.LGBMRanker(objective="lambdarank", metric="ndcg", eval_at=[100], lambdarank_truncation_level=100, learning_rate=0.02, num_leaves=31, min_child_samples=80, subsample=0.8, subsample_freq=1, colsample_bytree=0.5, reg_alpha=2.0, reg_lambda=10.0, n_estimators=2500, random_state=self.seed, n_jobs=-1, verbose=-1)` with `early_stopping(100, first_metric_only=True, verbose=False)`.
-     - In `predict_proba(X)`: convert raw ranking margins to `(0, 1)` via `scipy.special.expit` (or rank-preserving sigmoid after centering by validation/train median) so scores stay finite in `(0, 1)` and work seamlessly with `validate_submission` and `blend.py` (`rank` / `logit` modes)!
-     - Add unit test in `tests/test_pipeline.py` verifying `lgb_rank` trains cleanly on synthetic multi-cohort data, never mixes cohorts in queries, and outputs finite `(0, 1)` scores.
-  2. **Run 3-seed diverse models on the best feature stack from `T08`** (use `--seeds 42,1024,2026 --use-cache`):
-     - `rank_lgb_ms3_v1`: `--model lgb_rank`
-     - `tuned_lgb_ms3_v1`: `--model lightgbm --params '{"learning_rate":0.02,"num_leaves":31,"min_child_samples":100,"colsample_bytree":0.5,"subsample":0.8,"reg_alpha":2.0,"reg_lambda":10.0,"n_estimators":3500}'`
-     - `extratrees_lgb_ms3_v1`: `--model lightgbm --params '{"extra_trees":true,"learning_rate":0.02,"num_leaves":63,"min_child_samples":80,"colsample_bytree":0.5,"subsample":0.8,"reg_alpha":2.0,"reg_lambda":10.0,"n_estimators":3500}'`
-     - `tuned_xgb_ms3_v1`: `--model xgboost --params '{"learning_rate":0.02,"max_depth":5,"min_child_weight":50,"colsample_bytree":0.5,"subsample":0.8,"reg_alpha":2.0,"reg_lambda":10.0,"n_estimators":3500}'`
-  3. Record all metrics and run `scripts/blend.py` (`logit` and `rank`) across the new models + `fe_cat_ms3_catalog_deep_v1`; set Status to `READY_FOR_REVIEW`.
-- **Acceptance**: Unit tests pass, `lgb_rank` groups strictly within cohort, all 4 runs logged in `experiments/log.csv` with OOF/preds saved, ensemble OOF reported.
-- **Result**:
-  - _Fill in after running_
+- **Depends on**: `T10`
+- **Goal**: Add genuine non-tree diversity (PyTorch Tabular ResNet + Order-Sequence GRU on GTX 1650, OR scikit-learn Quantile+MLP/Logistic+TF-IDF if torch install is skipped) + out-of-month nested ensemble weight optimization & final 2 Kaggle submission candidates (1 max-CV ensemble + 1 conservative/drift-protected ensemble).
+- **Instructions**: _Architect will finalize exact spec after reviewing T10 results._
 
 ---
 
 ## Completed / Reviewed Archive
 
-### [T01]–[T05] Foundation, Baselines & `pricing_category` — `DONE`
-- `baseline_lgb_v1`: `0.720702` CV / `0.711895` temporal_mar / `0.451246` LL.
-- `baseline_cat_v1`: `0.718407` CV; `baseline_xgb_v1`: `0.720215` CV.
-- `fe_lgb_sessions_v1`: `0.719820` CV, **`0.713546` temporal_mar (+0.00165)** — retained for ensemble diversity.
-- `pricing_category` (`T05`, 28 cols): accepted into core stack after improving AUC & logloss on all 3 months.
+### [T01]–[T07] Foundation, Baselines, `sessions`, `pricing_category`, `cohort_norm`, `catalog_deep` — `DONE`
+- `baseline_lgb_v1`: `0.720702` CV / `0.711895` temp_mar.
+- `lgb_ms3_pricing_v1`: `0.721563` CV / `0.758135` PR-AUC / `0.449951` LL.
+- `fe_lgb_ms3_cohort_norm_v1`: `0.721818` CV, cut TEST−OOF drift in half (`+0.00565 -> +0.00315`).
+- `fe_cat_ms3_catalog_deep_v1`: CatBoost `+0.000591` PR-AUC with native categoricals.
 
-### [T06] Multi-Seed Anchor & `cohort_norm` — `DONE` (Both Retained)
-- `lgb_ms3_pricing_v1` (3 seeds, `139` cols): **`0.721563` CV**, `0.710763` temp_mar, **`0.758135` PR-AUC**, **`0.847418` AUC**, **`0.449951` logloss**. Validated submission saved (`submissions/lgb_ms3_pricing_v1.csv`).
-- `fe_lgb_ms3_cohort_norm_v1` (3 seeds, `151` cols): **`0.721818` CV (new best single model!)**, `0.722649` pooled AP20, `0.807533` P@20%, cut TEST-OOF mean drift in half (`+0.00565 -> +0.00315`). Cohort isolation verified in unit tests.
+### [T08] `catalog_deep_num` + In-Fold TF-IDF/SVD & Smoothed TE — `DONE` (Retained for Ensemble Diversity)
+- Clean, strictly leak-free `src/features/infold.py` (earliest-cutoff SVD basis + inner 5-fold OOF TE; 12/12 tests pass).
+- Standalone `fe_lgb_ms3_catnum_v1` (`0.720993`, `AUC=0.847426` best single AUC!) and `fe_lgb_ms3_infold_v1` (`0.719377`) received ~30% and ~8% weight in out-of-month logloss-optimal meta-blend (`LL=0.449657`).
 
-### [T07] `catalog_deep` — `DONE` (Numeric Retained for GBDT; Categoricals for CatBoost Only)
-- Clean, cohort-local, cutoff-safe implementation (10/10 tests pass).
-- Raw 4,505-brand native categoricals caused severe LightGBM split memorization (`0.693001`), while **numeric-only `catalog_deep` (13 cols)** improved LightGBM AUC (`0.847087`), logloss (`0.450461`), and March holdout (`+0.00222` to `0.710812`).
-- CatBoost (`fe_cat_ms3_catalog_deep_v1`) improved `PR-AUC (+0.000591)` and `logloss (-0.000144)` with native categoricals.
-- 5-model diverse logit blend (`submissions/blend_v1_07231.csv`) reached **`mean_monthly_ap20 = 0.723082`** (`+0.00238` over baseline).
+### [T09] `lambdarank` + Tuned Regularized GBDTs — `DONE` (MAJOR BREAKTHROUGH)
+- `tuned_lgb_ms3_v1`: **`0.722093` CV (new best single model!)**, `0.722800` pooled, `0.710838` temp_mar.
+- `rank_lgb_ms3_v1` (`lambdarank`, 500-row cohort queries, `NDCG@100`): `0.717374` standalone (`corr=0.9202` with binary GBDTs!).
+- Platt-calibrated `cal_logit` blend (`submissions/blend_v2_07252.csv`, `w_rank=0.20` + probability backbone): **`mean_monthly_ap20 = 0.725238`** (**`+0.00454` over baseline!**), Jan `0.73817` / Feb `0.72035` / Mar `0.71720`.
