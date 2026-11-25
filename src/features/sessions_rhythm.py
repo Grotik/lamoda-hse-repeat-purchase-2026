@@ -157,3 +157,26 @@ class SessionsRhythmFeatureBlock:
         )
         feats["gamma_hazard_90d"] = alive * prob_90d
         return feats.astype(np.float32)
+
+
+class SessionsCoreFeatureBlock(SessionsRhythmFeatureBlock):
+    name = "sessions_core"
+    columns = (
+        "decay_sessions7_hl180",
+        "decay_sessions7_hl90",
+        "decay_sessions7_hl365",
+        "decay_days_hl180",
+        "p_alive_empirical",
+        "expected_90d_poisson",
+        "orders_per_session_7d",
+        "orders_per_session_14d",
+        "same_day_order_share",
+        "burst_order_share_7d",
+        "recency_minus_s7_gap_mean",
+        "recency_over_s7_gap_median",
+        "s7_gap_cv",
+        "active_month_density",
+    )
+
+    def build(self, ctx: FeatureContext) -> pd.DataFrame:
+        return super().build(ctx).loc[:, list(self.columns)]

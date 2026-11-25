@@ -91,6 +91,7 @@ def run_experiment(
     feature_blocks: list[str] | None = None,
     n_splits: int = N_FOLDS,
     seed: int = RANDOM_SEED,
+    seeds: list[int] | None = None,
     run_temporal_check: bool = True,
     temporal_val_date: str = TEMPORAL_VAL_DATE,
     make_submission: bool = False,
@@ -106,27 +107,30 @@ def run_experiment(
     dates_train = train_df[DATE_COL]
     cat_cols = _detect_cat_cols(X_train)
 
-    # 1. Stratified (scoring_date, target) K-Fold CV
-    folds = make_stratified_cohort_folds(train_df, n_splits=n_splits, seed=seed)
+    seed_list = list(seeds) if seeds else [seed]
+
+    # 1. Stratified (scoring_date, target) K-Fold CV (with optional multi-seed bagging)
+    folds = make_stratified_cohort_folds(train_df, n_splits=n_splits, seed=seed_list[0])
     oof_preds = np.zeros(len(train_df), dtype=np.float64)
     test_preds = np.zeros(len(test_df), dtype=np.float64)
     importances: list[pd.Series] = []
 
-    for fold_idx, (tr_idx, va_idx) in enumerate(folds):
-        model = create_model(model_name, params=model_params, seed=seed + fold_idx)
-        model.fit(
-            X_train.iloc[tr_idx],
-            y_train[tr_idx],
-            X_val=X_train.iloc[va_idx],
-            y_val=y_train[va_idx],
-            cat_cols=cat_cols,
-        )
-        oof_preds[va_idx] = model.predict_proba(X_train.iloc[va_idx])
-        test_preds += model.predict_proba(X_te) / n_splits
+    for s in seed_list:
+        for fold_idx, (tr_idx, va_idx) in enumerate(folds):
+            model = create_model(model_name, params=model_params, seed=s + fold_idx)
+            model.fit(
+                X_train.iloc[tr_idx],
+                y_train[tr_idx],
+                X_val=X_train.iloc[va_idx],
+                y_val=y_train[va_idx],
+                cat_cols=cat_cols,
+            )
+            oof_preds[va_idx] += model.predict_proba(X_train.iloc[va_idx]) / len(seed_list)
+            test_preds += model.predict_proba(X_te) / (n_splits * len(seed_list))
 
-        imp = model.get_feature_importance(list(X_train.columns))
-        if imp is not None:
-            importances.append(imp)
+            imp = model.get_feature_importance(list(X_train.columns))
+            if imp is not None:
+                importances.append(imp)
 
     cv_metrics = evaluate_predictions(y_train, oof_preds, scoring_dates=dates_train)
 
@@ -136,15 +140,17 @@ def run_experiment(
         tr_t_idx, va_t_idx = make_temporal_holdout_split(
             train_df, val_date=temporal_val_date
         )
-        t_model = create_model(model_name, params=model_params, seed=seed)
-        t_model.fit(
-            X_train.iloc[tr_t_idx],
-            y_train[tr_t_idx],
-            X_val=X_train.iloc[va_t_idx],
-            y_val=y_train[va_t_idx],
-            cat_cols=cat_cols,
-        )
-        t_preds = t_model.predict_proba(X_train.iloc[va_t_idx])
+        t_preds = np.zeros(len(va_t_idx), dtype=np.float64)
+        for s in seed_list:
+            t_model = create_model(model_name, params=model_params, seed=s)
+            t_model.fit(
+                X_train.iloc[tr_t_idx],
+                y_train[tr_t_idx],
+                X_val=X_train.iloc[va_t_idx],
+                y_val=y_train[va_t_idx],
+                cat_cols=cat_cols,
+            )
+            t_preds += t_model.predict_proba(X_train.iloc[va_t_idx]) / len(seed_list)
         temporal_mar_ap20 = ap_at_k(y_train[va_t_idx], t_preds)
 
     # 3. Save OOF and test predictions for ensembling

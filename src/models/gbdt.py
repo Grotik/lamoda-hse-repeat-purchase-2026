@@ -12,16 +12,39 @@ from src.metrics import ap_at_k
 from src.models.base import BaseModel
 
 
+def _fit_categorical_dtypes(
+    df: pd.DataFrame, cat_cols: list[str] | None
+) -> dict[str, pd.CategoricalDtype]:
+    dtypes: dict[str, pd.CategoricalDtype] = {}
+    if not cat_cols:
+        return dtypes
+    for c in cat_cols:
+        if c in df.columns:
+            cats = pd.Index(df[c].dropna().astype(str).unique())
+            dtypes[c] = pd.CategoricalDtype(categories=cats)
+    return dtypes
+
+
+def _apply_categorical_dtypes(
+    df: pd.DataFrame, cat_dtypes: dict[str, pd.CategoricalDtype]
+) -> pd.DataFrame:
+    if not cat_dtypes:
+        return df
+    out = df.copy()
+    for c, dtype in cat_dtypes.items():
+        if c in out.columns:
+            s = out[c].astype("object")
+            mask = s.notna()
+            s_str = pd.Series(pd.NA, index=out.index, dtype="object")
+            s_str.loc[mask] = s.loc[mask].astype(str)
+            out[c] = pd.Categorical(s_str, dtype=dtype)
+    return out
+
+
 def _prepare_categoricals(
     df: pd.DataFrame, cat_cols: list[str] | None
 ) -> pd.DataFrame:
-    if not cat_cols:
-        return df
-    out = df.copy()
-    for c in cat_cols:
-        if c in out.columns:
-            out[c] = out[c].astype("category")
-    return out
+    return _apply_categorical_dtypes(df, _fit_categorical_dtypes(df, cat_cols))
 
 
 class HistGBDTModel(BaseModel):
@@ -73,6 +96,7 @@ class LightGBMModel(BaseModel):
         super().__init__(params, seed)
         self.model: Any = None
         self._cat_cols: list[str] = []
+        self._cat_dtypes: dict[str, pd.CategoricalDtype] = {}
 
     def fit(
         self,
@@ -110,11 +134,12 @@ class LightGBMModel(BaseModel):
         fit_params = {k: v for k, v in self.params.items() if k != "early_stopping_rounds"}
         defaults.update(fit_params)
 
-        X_tr = _prepare_categoricals(X_train, self._cat_cols)
+        self._cat_dtypes = _fit_categorical_dtypes(X_train, self._cat_cols)
+        X_tr = _apply_categorical_dtypes(X_train, self._cat_dtypes)
         self.model = lgb.LGBMClassifier(**defaults)
 
         if X_val is not None and y_val is not None:
-            X_va = _prepare_categoricals(X_val, self._cat_cols)
+            X_va = _apply_categorical_dtypes(X_val, self._cat_dtypes)
             # Early stop on smooth binary_logloss (first_metric_only=True) to avoid
             # single-fold AP@20% early-stopping noise (+/-0.003 fold variance).
             fit_kwargs: dict[str, Any] = {
@@ -136,7 +161,7 @@ class LightGBMModel(BaseModel):
 
     def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
         assert self.model is not None, "Model must be fitted before predict_proba."
-        X_ev = _prepare_categoricals(X, self._cat_cols)
+        X_ev = _apply_categorical_dtypes(X, self._cat_dtypes)
         return self.model.predict_proba(X_ev)[:, 1].astype(np.float64)
 
     def get_feature_importance(self, feature_names: list[str]) -> pd.Series | None:
@@ -158,6 +183,7 @@ class CatBoostModel(BaseModel):
         super().__init__(params, seed)
         self.model: Any = None
         self._cat_cols: list[str] = []
+        self._cat_dtypes: dict[str, pd.CategoricalDtype] = {}
 
     def fit(
         self,
@@ -191,13 +217,13 @@ class CatBoostModel(BaseModel):
 
         X_tr = X_train.copy()
         for c in self._cat_cols:
-            X_tr[c] = X_tr[c].astype(str).fillna("__MISSING__")
+            X_tr[c] = X_tr[c].astype("object").fillna("__MISSING__").astype(str)
 
         self.model = CatBoostClassifier(**defaults)
         if X_val is not None and y_val is not None:
             X_va = X_val.copy()
             for c in self._cat_cols:
-                X_va[c] = X_va[c].astype(str).fillna("__MISSING__")
+                X_va[c] = X_va[c].astype("object").fillna("__MISSING__").astype(str)
             self.model.fit(
                 X_tr,
                 y_train,
@@ -213,7 +239,7 @@ class CatBoostModel(BaseModel):
         assert self.model is not None, "Model must be fitted before predict_proba."
         X_ev = X.copy()
         for c in self._cat_cols:
-            X_ev[c] = X_ev[c].astype(str).fillna("__MISSING__")
+            X_ev[c] = X_ev[c].astype("object").fillna("__MISSING__").astype(str)
         return self.model.predict_proba(X_ev)[:, 1].astype(np.float64)
 
     def get_feature_importance(self, feature_names: list[str]) -> pd.Series | None:
@@ -235,6 +261,7 @@ class XGBoostModel(BaseModel):
         super().__init__(params, seed)
         self.model: Any = None
         self._cat_cols: list[str] = []
+        self._cat_dtypes: dict[str, pd.CategoricalDtype] = {}
 
     def fit(
         self,
@@ -271,10 +298,11 @@ class XGBoostModel(BaseModel):
         }
         defaults.update(self.params)
 
-        X_tr = _prepare_categoricals(X_train, self._cat_cols)
+        self._cat_dtypes = _fit_categorical_dtypes(X_train, self._cat_cols)
+        X_tr = _apply_categorical_dtypes(X_train, self._cat_dtypes)
         self.model = xgb.XGBClassifier(**defaults)
         if X_val is not None and y_val is not None:
-            X_va = _prepare_categoricals(X_val, self._cat_cols)
+            X_va = _apply_categorical_dtypes(X_val, self._cat_dtypes)
             self.model.fit(X_tr, y_train, eval_set=[(X_va, y_val)], verbose=False)
         else:
             # Remove early_stopping_rounds if no eval_set
@@ -284,7 +312,7 @@ class XGBoostModel(BaseModel):
 
     def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
         assert self.model is not None, "Model must be fitted before predict_proba."
-        X_ev = _prepare_categoricals(X, self._cat_cols)
+        X_ev = _apply_categorical_dtypes(X, self._cat_dtypes)
         return self.model.predict_proba(X_ev)[:, 1].astype(np.float64)
 
     def get_feature_importance(self, feature_names: list[str]) -> pd.Series | None:

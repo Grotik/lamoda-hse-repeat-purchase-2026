@@ -42,6 +42,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--folds", type=int, default=N_FOLDS, help="Number of CV folds.")
     parser.add_argument("--seed", type=int, default=RANDOM_SEED, help="Random seed.")
     parser.add_argument(
+        "--seeds",
+        default="",
+        help="Optional comma-separated seeds for multi-seed bagging (e.g. 42,1024,2026).",
+    )
+    parser.add_argument(
         "--use-cache",
         action="store_true",
         help="Cache built feature matrices in cache/.",
@@ -91,7 +96,13 @@ def main() -> None:
     if not te_meta.get("cache_hit"):
         print("      Test lag audit: ", te_meta["audit"])
 
-    print(f"[3/3] Running {args.folds}-fold CV + temporal check with model={args.model} ...")
+    seed_list = (
+        [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
+        if args.seeds
+        else None
+    )
+
+    print(f"[3/3] Running {args.folds}-fold CV + temporal check with model={args.model} (seeds={seed_list or [args.seed]}) ...")
     res = run_experiment(
         run_id=args.name,
         train_df=ds.train,
@@ -104,6 +115,7 @@ def main() -> None:
         feature_blocks=blocks,
         n_splits=args.folds,
         seed=args.seed,
+        seeds=seed_list,
         run_temporal_check=not args.skip_temporal,
         make_submission=args.submit,
         notes=args.notes,

@@ -201,6 +201,100 @@ class TestSessionsRhythm(unittest.TestCase):
         )
 
 
+class TestPricingCategory(unittest.TestCase):
+    def test_pricing_features_and_cohort_isolation(self) -> None:
+        targets = pd.DataFrame(
+            {
+                "customer_id": [50, 10, 20, 30],
+                "scoring_date": ["2022-05-01", "2022-04-01", "2022-04-01", "2022-04-01"],
+            }
+        )
+        products = pd.DataFrame(
+            {
+                "product_id": [100, 101],
+                "category": ["CLOTHES", "FOOTWEAR"],
+                "category2": ["TOPS", "SHOES"],
+            }
+        )
+        orders = pd.DataFrame(
+            [
+                (10, 10, "2021-12-01", 100, 40.0, 5.0, 0.0),
+                (10, 11, "2022-02-01", 100, 20.0, 10.0, 0.0),
+                (10, 12, "2022-03-01", 100, 60.0, 20.0, 40.0),
+                (10, 13, "2022-03-18", 100, 100.0, 25.0, 50.0),
+                (10, 13, "2022-03-18", 101, 80.0, 5.0, 0.0),
+                (10, 14, "2022-03-19", 100, 10000.0, 56.0, 0.0),  # After the April cutoff.
+                (20, 20, "2022-02-14", 100, 120.0, 0.0, 99.0),
+                (50, 50, "2022-01-05", 100, 200.0, 0.0, 0.0),
+                (50, 51, "2022-03-05", 100, 300.0, 0.0, 0.0),
+            ],
+            columns=[
+                "customer_id", "order_id", "order_date", "product_id", "paid_price",
+                "loyalty_percent", "discount_percent",
+            ],
+        )
+        blocks = ["pricing_category"]
+        result, meta = build_feature_matrix(targets, orders, products, block_names=blocks)
+        self.assertEqual(meta["audit"]["rows_dropped_future_leak"], 1)
+        without_future, _ = build_feature_matrix(
+            targets, orders.loc[orders["order_id"] != 14], products, block_names=blocks
+        )
+        pd.testing.assert_frame_equal(result, without_future)
+        self.assertEqual(result.shape, (4, 28))
+        self.assertFalse(np.isinf(result.to_numpy()).any())
+        slugs = ("accessories", "clothes", "food", "footwear", "home", "perfume_beauty", "toys")
+        category_columns = {
+            f"cat_{prefix}_{slug}" for prefix in ("item_share", "recency") for slug in slugs
+        }
+        self.assertTrue(category_columns.issubset(result.columns))
+
+        # May orders here precede the April cutoff and share the same category2.
+        # An earlier-date filter alone would still let May prices affect April's median.
+        changed_orders = orders.copy()
+        changed_orders.loc[changed_orders["order_id"] == 50, "paid_price"] = 4000.0
+        changed, _ = build_feature_matrix(targets, changed_orders, products, block_names=blocks)
+        result = result.set_axis(targets["customer_id"])
+        changed = changed.set_axis(targets["customer_id"])
+        relative_columns = ["rel_price_cat2_mean", "rel_price_cat2_std", "rel_price_cat2_last_order"]
+        pd.testing.assert_frame_equal(
+            result.loc[[10, 20, 30], relative_columns],
+            changed.loc[[10, 20, 30], relative_columns],
+            check_exact=True,
+        )
+        self.assertNotEqual(result.loc[50, relative_columns[-1]], changed.loc[50, relative_columns[-1]])
+
+        # Only the April cohort's TOPS prices contribute to its median of 60.
+        item_ratios = np.array([40, 20, 60, 100, 80]) / np.array([60.001] * 4 + [80.001])
+        expected = {
+            "cat_item_share_clothes": 4 / 5,
+            "cat_item_share_footwear": 1 / 5,
+            "cat_item_share_toys": 0,
+            "cat_recency_clothes": 0,
+            "cat_recency_footwear": 0,
+            "mean_full_price": 88,
+            "effective_discount_rate": 1 - 300 / (440 + 1e-5),
+            "rel_price_cat2_mean": item_ratios.mean(),
+            "rel_price_cat2_std": item_ratios.std(ddof=1),
+            "rel_price_cat2_last_order": item_ratios[-2:].mean(),
+            "loyalty_mean_90d": 15,
+            "loyalty_trend_90_365": 2.5,
+            "loyalty_ge15_order_share": 0.5,
+            "days_since_last_loyalty_order": 0,
+            "heavy_discount_share_30": 2 / 5,
+            "discount_mean_90d": 22.5,
+            "discount_trend_90_365": 4.5,
+            "aov_last3_over_all": 52 / 45,
+            "items_last3_over_all": 16 / 15,
+        }
+        for name, value in expected.items():
+            with self.subTest(feature=name):
+                self.assertAlmostEqual(float(result.loc[10, name]), value, places=6)
+        self.assertEqual(result.loc[20, "mean_full_price"], 2400.0)
+        self.assertTrue(np.isnan(result.loc[10, "cat_recency_toys"]))
+        self.assertTrue(np.isnan(result.loc[20, "days_since_last_loyalty_order"]))
+        self.assertTrue(np.isnan(result.loc[30, "mean_full_price"]))
+
+
 class TestEndToEndSmoke(unittest.TestCase):
     def test_synthetic_pipeline_end_to_end(self) -> None:
         rng = np.random.default_rng(42)

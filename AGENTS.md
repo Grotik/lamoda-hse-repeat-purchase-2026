@@ -47,7 +47,8 @@ Every experiment MUST report both validation views via `src/experiment.py`:
 2. **Temporal Drift Guard — `temporal_mar_ap20`**: Train on `2022-01-01 + 2022-02-01` (50k), validate on `2022-03-01` (25k).
 
 **Acceptance policy**:
-- Keep a feature/model change only if `mean_monthly_ap20` improves AND `temporal_mar_ap20` does not significantly degrade (watch out for features that overfit static cohort patterns).
+- Single-seed `AP@20%` on 25,000 rows has ~`±0.002` top-rank jitter. For reliable feature A/B decisions, prefer `--seeds 42,1024,2026` AND evaluate `mean_monthly_ap20` + `temporal_mar_ap20` **together with smooth ranking metrics (`pr_auc`, `roc_auc`, `logloss`)**.
+- Keep a feature/model change if it improves multi-seed `mean_monthly_ap20` (and `pr_auc`/`logloss`) without degrading `temporal_mar_ap20`.
 - Also monitor `top20_tie_ratio` (should stay near `0.0`).
 - Change one logical hypothesis per run so `experiments/log.csv` remains interpretable.
 

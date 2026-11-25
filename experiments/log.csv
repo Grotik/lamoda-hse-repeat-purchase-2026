@@ -3,3 +3,6 @@ timestamp,run_id,model,feature_blocks,n_features,mean_monthly_ap20,jan_ap20,feb_
 2026-11-25T16:28:50,baseline_cat_v1,catboost,"rfm,temporal,catalog",111,0.718407,0.731705,0.714404,0.709113,0.704723,0.718792,0.805133,0.84588,0.755059,0.452007,0.0,catboost baseline anchor
 2026-11-25T16:30:19,baseline_xgb_v1,xgboost,"rfm,temporal,catalog",111,0.720215,0.729752,0.713244,0.717648,0.710968,0.719581,0.805,0.846106,0.755925,0.451648,0.001733,xgboost baseline anchor
 2026-11-25T16:34:54,fe_lgb_sessions_v1,lightgbm,"rfm,temporal,catalog,sessions_rhythm",167,0.71982,0.72894,0.713561,0.716959,0.713546,0.719937,0.806067,0.846266,0.75573,0.451561,0.0,add sessions_rhythm block
+2026-11-25T16:44:05,baseline_lgb_v2,lightgbm,"rfm,temporal,catalog",111,0.720813,0.73212,0.715433,0.714885,0.711895,0.72101,0.806133,0.846601,0.756679,0.450985,0.0,lgb anchor with smooth logloss early stopping
+2026-11-25T16:44:56,fe_lgb_sessions_core_v1,lightgbm,"rfm,temporal,catalog,sessions_core",125,0.720317,0.730945,0.716149,0.713858,0.712056,0.720332,0.8054,0.846382,0.756432,0.451203,0.0,lean 14-feature sessions_core ablation
+2026-11-25T16:48:45,fe_lgb_pricing_cat_v1,lightgbm,"rfm,temporal,catalog,pricing_category",139,0.720654,0.734772,0.715195,0.711994,0.708596,0.721141,0.806133,0.847012,0.75712,0.450509,0.0,add pricing_category block to baseline_lgb_v2
