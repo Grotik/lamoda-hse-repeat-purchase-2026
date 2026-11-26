@@ -29,6 +29,88 @@ Shared task queue for coordinating work on **Lamoda HSE Repeat Purchase 2026**.
 
 ## Completed / Reviewed Archive
 
+### [T14] Breakthrough `cat_cycles` Feature Block (Per-Category Order & Unique-Date Cycles) + Multi-Family Tree Suite — `DONE`
+- **Pre-step**: Inspect `git status` and commit the reviewed `T13` working tree first (`src/features/tempo_cycles.py`, `src/features/registry.py`, `tests/test_pipeline.py`, `experiments/log.csv`, `TASKS.md`, importance CSVs) before editing files for `T14`.
+- **Forensic EDA Round-2 Breakthrough**:
+  - Calibrated residual analysis on `lgb_tc_ms3_v1` (`0.73828` CV) revealed a massive second structural signal operating **exclusively at the `(customer_id, category)` level** (NOT `category2`, `brand`, or `gender_product`):
+    - Every major `category` (`CLOTHES`, `FOOTWEAR`, `ACCESSORIES`, `PERFUME & BEAUTY`, `HOME`) exhibits the exact same 1-day vertical cliff at `c_dmed = (c_rec - 14) - c_gmed = 0 -> +1` (`FOOTWEAR`: `+29.7pp`, `ACCESSORIES`: `+24.2pp`; unique-date per-category cliff is even sharper at `+16.7pp` pooled vs `+13.4pp` order-level!) and the exact same `[90, 105)` dead zone cliff (`+15.5pp` rebound at `105+`).
+    - On frequent multi-category VIPs (`n_ord >= 16`), `cat_cnt_in_zone` (number of repeated categories with `c_pmed in [-14, 105)`) creates a **`-17pp` to `-23.6pp` split**: e.g., `n_ord=16..25`: `zone0 = 0.759` vs `zone2+ = 0.524`; `n_ord=26..50`: `zone0 = 0.860` vs `zone2+ = 0.690`!
+    - **Diagnostic verification on strict future March holdout (`Jan+Feb -> Mar`)**:
+      - `T13` (`220` cols, 1-seed LGB `L31`): `mar_ap20 = 0.728065`, `PR-AUC = 0.759069`, `logloss = 0.449600`.
+      - `T13 + cat_cycles` (`369` cols, 1-seed LGB `L31`): **`mar_ap20 = 0.756229` (`+0.02816`!)**, `PR-AUC = 0.771733`, `logloss = 0.443863`.
+      - `T13 + cat_cycles` (`369` cols, 1-seed LGB `L63`): **`mar_ap20 = 0.756847` (`+0.02878`!!)**, `PR-AUC = 0.772507`, `logloss = 0.443488`.
+      - March Rank `1..500` precision jumped `98.0% -> 99.2%` (`4` FPs), Rank `501..1000` jumped `90.8% -> 96.6%` (FPs cut by `63%`: `46 -> 17`), Rank `1001..2000` jumped `87.8% -> 91.0%`!
+- **Deliverables**:
+  1. Create `src/features/cat_cycles.py` implementing `CategoryCyclesFeatureBlock` (`name = "cat_cycles"`) and register it in `src/features/registry.py`. Strictly use cutoff-filtered `ctx.orders` (`<= scoring_date - 14d`), assemble cleanly via `pd.concat` (avoid DataFrame fragmentation warnings), output `float32` indexed by `customer_id`, zero forbidden columns, zero duplicate column names with existing blocks:
+     - **A. Order-ID level per-category cycles (over all categories with `cnt >= 2`)**:
+       - For each `(customer_id, category)` with `cnt >= 2`: compute `rec = min(days_before_scoring)`, `gmed = median(gaps)`, `gmean = mean(gaps)`, `g365 = median(gaps where prev days_before_cutoff <= 365)`, `pmed = gmed - rec`, `dmed = (rec - 14) - gmed`, `pmean = gmean - rec`, `p365 = g365 - rec`, `p2med = 2*gmed - rec`, `dist45 = |pmed - 45|`, `dist_core = |pmed - clip(pmed, 20, 70)|`, `in_core = (20 < pmed <= 70)`, `in_win = (0 < pmed <= 90)`, `in_dead = (90 <= pmed < 105)`, `in_lag = (-14 <= pmed <= 0)`, `in_zone = (-14 <= pmed < 105)`, `dgt0 = (dmed > 0)`.
+       - **Customer-level aggregates across all repeated categories**: `cat_n_rep`, `cat_min_dist45`, `cat_max_dist45`, `cat_min_dist_core`, `cat_min_pmed`, `cat_max_pmed`, `cat_mean_pmed`, `cat_med_pmed`, `cat_wmean_pmed` (weighted by `cnt`), `cat_min_dmed`, `cat_max_dmed`, `cat_cnt_core`, `cat_frac_core`, `cat_cnt_win`, `cat_cnt_dead`, `cat_any_dead`, `cat_cnt_lag`, `cat_cnt_in_zone`, `cat_frac_in_zone`, `cat_any_in_zone`, `cat_cnt_dgt0`, `cat_frac_dgt0`, `cat_all_dgt0`.
+       - **Key representative categories** (3 views: `closest` = min `dist45`, `dom` = max `cnt` tie-break min `rec`, `rec` = min `rec`): for each view include `pmed`, `dmed`, `gmed`, `rec`, `cnt`, `p365`, `p2med` (plus `pmean` for `dom`).
+       - **Per-category pivots** for the 5 main categories (`CLOTHES` -> `cl`, `FOOTWEAR` -> `fw`, `ACCESSORIES` -> `ac`, `PERFUME & BEAUTY` -> `pb`, `HOME` -> `hm`): `cc_{short}_{pmed, dmed, gmed, rec, cnt, p365, p2med, pmean, in_zone, in_core, in_dead, in_lag, dgt0, dist45}`.
+     - **B. Unique-date level per-category cycles** (collapsing same-day orders within `(customer_id, category)` -> sharper `+16.7pp` 1-day cliff):
+       - Customer-level aggs: `catu_cnt_in_zone`, `catu_frac_in_zone`, `catu_cnt_dgt0`, `catu_frac_dgt0`, `catu_all_dgt0`, `catu_min_dist45`, `catu_min_pmed`, `catu_max_pmed`, `catu_min_dmed`, `catu_max_dmed`; `catu_rec_{pmed,dmed,gmed}`; `catu_dom_{pmed,dmed,gmed}`; and per-category pivots `ccu_{cl,fw,ac,pb}_{pmed,dmed,dgt0}`.
+     - **C. Cross-category & overall-zone interactions**:
+       - `last_is_dom_cat` (whether last order's category equals customer's dominant item category), `cat_active_90d`, `cat_active_180d`, `cat_active_365d`, plus `ov_plus_cat_in_zone` (`overall p_med in [-14, 105)` + `cat_cnt_in_zone`) and `ov_and_cat_zone0` (both `0`, using `ctx.baskets` overall `p_med` so `cat_cycles` stays self-contained!).
+  2. Add unit tests in `tests/test_pipeline.py` verifying `cat_cycles` builds cleanly (including 1-order / 1-category customers), enforces the 14-day cutoff, produces identical unique-date vs order-id semantics on multi-order days, and has zero duplicate columns with all clean blocks (`F_NUM`, `F_CAT`). Run `.\.venv\Scripts\python.exe -m unittest discover -s tests -v`.
+  3. Run multi-seed (`--seeds 42,1024,2026`) tree-only experiments with `--use-cache` (NO `cohort_norm`!):
+     - Feature set `F_NUM_CC = rfm,temporal,catalog,sessions_core,pricing_category,catalog_deep_num,tempo_cycles,cat_cycles`
+     - Feature set `F_CAT_CC = rfm,temporal,catalog,sessions_core,pricing_category,catalog_deep,tempo_cycles,cat_cycles`
+     - `lgb_cc_l31_ms3_v1`: `lightgbm` (`num_leaves=31`, `colsample_bytree=0.7`) on `F_NUM_CC`
+     - `lgb_cc_l63_ms3_v1`: `lightgbm` (`--model-param num_leaves=63 --model-param min_child_samples=50 --model-param colsample_bytree=0.7`) on `F_NUM_CC`
+     - `stage2_top35_cc_ms3_v1`: `lgb_top45` (`--model-param candidate_quantile=0.65`) on `F_NUM_CC`
+     - `stage2_top45_cc_ms3_v1`: `lgb_top45` (`--model-param candidate_quantile=0.55`) on `F_NUM_CC`
+     - `rank_lgb_cc_ms3_v1`: `lgb_rank` (`--model-param rank_query_size=500 --model-param eval_at=[100]`) on `F_NUM_CC`
+     - `xgb_cc_ms3_v1`: `xgboost` on `F_NUM_CC`
+     - `cat_cc_ms3_v1`: `catboost` on `F_CAT_CC`
+  4. Blend the new `cc` multi-family tree suite (`scripts/blend.py --mode cal_logit` optimizing weights on CV) -> save validated submission `submissions/sub_catcyc_v1.csv` (verify `validate_submission` passes with `0.0` ties).
+- **Acceptance**: Massive jump on BOTH `mean_monthly_ap20` (expected `~0.765–0.775+`) and `temporal_mar_ap20` (expected `~0.755–0.760+`) + `pr_auc` + `logloss` vs `T13` champion (`0.74068` CV / `0.73164` temp_mar).
+- **Result**
+  - Reviewed T13 committed as `caaff4e`. All 27 unit tests passed. The `cat_cycles` block adds 149 `float32` columns with stable names, including in sparse histories. Both clean stacks had unique feature names, cutoff-safe inputs and 75,000 train / 25,000 test rows.
+  - The order view preserves distinct same-day baskets and their zero gaps. The date view collapses same-day baskets within a category. The category of a mixed basket is the category with the most items, with category names breaking ties. Active-category windows measure age in days from the cutoff.
+  - Every model ran with seeds `42,1024,2026`, six CPU threads, five cohort-stratified OOF folds and the Jan+Feb → Mar holdout. Both stacks used cached features and omitted `cohort_norm`. LambdaRank used `query_size=500` and `eval_at=[100]`. The rerankers reused 54 identical fold-local Stage 1 fits and trained Stage 2 separately for each quantile.
+
+  | Run | Features | Mean monthly AP@20% | March temporal AP@20% | PR-AUC | Logloss | ROC-AUC | Top-20% ties OOF / test |
+  |---|---:|---:|---:|---:|---:|---:|---:|
+  | `lgb_cc_l31_ms3_v1` | 369 | 0.7613787216170772 | 0.7583753896484546 | 0.7782354374618377 | 0.43889343971758826 | 0.8530485271478625 | 0.0 / 0.0 |
+  | `lgb_cc_l63_ms3_v1` | 369 | 0.7635011692178075 | 0.7585081885879588 | 0.7784565349233973 | 0.43886211676556675 | 0.8530857836256805 | 0.0 / 0.0 |
+  | `stage2_top35_cc_ms3_v1` | 369 | 0.7626548880386244 | 0.7571199052158815 | 0.7770385209858806 | 0.4509494039893505 | 0.8509554507869314 | 0.0 / 0.0 |
+  | `stage2_top45_cc_ms3_v1` | 369 | 0.761939741216187 | 0.7601263322572468 | 0.7777656147543264 | 0.44490410304110906 | 0.851911748565803 | 0.0 / 0.0 |
+  | `rank_lgb_cc_ms3_v1` | 369 | 0.7574736589523031 | 0.74932647588155 | 0.768441231562159 | 0.49393460746590717 | 0.8433191028496627 | 0.0 / 0.0 |
+  | `xgb_cc_ms3_v1` | 369 | 0.7626888330788465 | 0.7560515969734155 | 0.7784319024651459 | 0.43898223552755505 | 0.8528701321435102 | 0.00019999999999997797 / 0.0 |
+  | `cat_cc_ms3_v1` | 375 | 0.7597925956914939 | 0.7543059552465442 | 0.7772978867824989 | 0.43971890963873805 | 0.8526609261638743 | 0.0 / 0.0 |
+
+  All seven OOF and test arrays were finite with the expected dimensions. Recomputed metrics matched the logged precision.
+
+  | Run | January OOF AP@20% | February OOF AP@20% | March OOF AP@20% | Pooled AP@20% | Pooled P@20% |
+  |---|---:|---:|---:|---:|---:|
+  | `lgb_cc_l31_ms3_v1` | 0.7742549446628049 | 0.7522395594129856 | 0.757641660775441 | 0.7618508139275579 | 0.8219333333333333 |
+  | `lgb_cc_l63_ms3_v1` | 0.7753315662197865 | 0.7551570988048965 | 0.7600148426287394 | 0.763981447169475 | 0.8240666666666666 |
+  | `stage2_top35_cc_ms3_v1` | 0.7741732950076546 | 0.7526960251073821 | 0.7610953440008364 | 0.7630672575726776 | 0.8225333333333333 |
+  | `stage2_top45_cc_ms3_v1` | 0.7741188815227893 | 0.7527858926417682 | 0.7589144494840039 | 0.7619785080558602 | 0.8216666666666667 |
+  | `rank_lgb_cc_ms3_v1` | 0.7726064178903059 | 0.7483762740293888 | 0.751438284937215 | 0.7574829987059726 | 0.8175333333333333 |
+  | `xgb_cc_ms3_v1` | 0.7749242399345201 | 0.7535168277610095 | 0.7596254315410097 | 0.7632653813237237 | 0.823 |
+  | `cat_cc_ms3_v1` | 0.76956211005887 | 0.7530363554624675 | 0.7567793215531444 | 0.7604207539022612 | 0.8210666666666666 |
+
+  The standalone LightGBM comparisons include the requested tree-configuration changes.
+
+  | Run | T13 comparator | Δ mean monthly AP@20% | Δ March temporal AP@20% | Δ PR-AUC | Δ logloss |
+  |---|---|---:|---:|---:|---:|
+  | `lgb_cc_l31_ms3_v1` | `lgb_tc_ms3_v1` | +0.023097013 | +0.027161089 | +0.011299630 | -0.005748299 |
+  | `lgb_cc_l63_ms3_v1` | `lgb_tc_ms3_v1` | +0.025219460 | +0.027293888 | +0.011520728 | -0.005779622 |
+  | `stage2_top35_cc_ms3_v1` | `stage2_top35_tc_ms3_v1` | +0.022284687 | +0.025475589 | +0.011401630 | -0.007246766 |
+  | `stage2_top45_cc_ms3_v1` | `stage2_top45_tc_ms3_v1` | +0.021881179 | +0.029748930 | +0.011300096 | -0.006522604 |
+  | `rank_lgb_cc_ms3_v1` | `rank_lgb_tc_ms3_v1` | +0.021702756 | +0.021869608 | +0.010924572 | -0.006802680 |
+  | `xgb_cc_ms3_v1` | `xgb_tc_ms3_v1` | +0.024196335 | +0.025407186 | +0.011836411 | -0.006073005 |
+  | `cat_cc_ms3_v1` | `cat_tc_ms3_v1` | +0.021408621 | +0.026936134 | +0.010609423 | -0.005254740 |
+
+  - Best single CV model was `lgb_cc_l63_ms3_v1` at 0.7635011692178075 (+0.023130968 versus the best T13 single). Best March holdout model was `stage2_top45_cc_ms3_v1` at 0.7601263322572468 (+0.028482016 versus T13).
+  - The leading new features for `lgb_cc_l63_ms3_v1` by model importance were `cat_rec_cnt` (1507.18), `cat_closest_p2med` (1463.77), `cat_closest_gmed` (1271.54), `cat_closest_cnt` (1088.57), `cat_max_dist45` (1033.14).
+  - The `cal_logit` blend used leave-one-month-out Platt calibration and optimized mean monthly AP@20% over 461 weight vectors on the labeled training OOF scores. Its weights were `lgb_cc_l31_ms3_v1` 3%, `lgb_cc_l63_ms3_v1` 61%, `stage2_top35_cc_ms3_v1` 3%, `stage2_top45_cc_ms3_v1` 5%, `rank_lgb_cc_ms3_v1` 11%, `xgb_cc_ms3_v1` 12%, `cat_cc_ms3_v1` 5%.
+  - Blend OOF mean monthly AP@20% was 0.7643366593275643 (+0.023655651 versus T13 and +0.000835490 versus the best T14 single). Equal weights reached 0.7635901516766919. The reported blend CV uses the OOF predictions used to tune weights.
+  - Blend OOF PR-AUC was 0.7786259748294494 (+0.012222996 versus T13), logloss was 0.43883415577232016 (-0.007250513), ROC-AUC was 0.8529323675177327, pooled AP@20% was 0.7641617777761339, pooled P@20% was 0.8238, and OOF ties were 0.0. Per-month OOF AP@20% was 2022-01-01 0.7762911554184626, 2022-02-01 0.754507465247195, 2022-03-01 0.7622113573170355.
+  - The blend fell short of the expected CV lower bound of 0.765, and the best individual temporal score reached the expected March lower bound of 0.755.
+  - `submissions/sub_catcyc_v1.csv` passed `src.submission.validate_submission` after CSV readback. All 25,000 IDs matched the sample in order. Scores ranged from 0.027122111844329548 to 0.9899065996809694, with 0.0 top-20% ties.
+
 ### [T13] Breakthrough `tempo_cycles` Feature Block + Multi-Family Tree Suite — `DONE`
 - **Strategic Direction**: **Trees-only (`LightGBM`, `CatBoost`, `XGBoost`) + Deep EDA & Feature Engineering** (no neural networks). Current Kaggle Public LB = **`0.72383` (#6)** from `submissions/final_sub1_maxcv_07262.csv` (`0.72622` CV). Goal: close the gap toward `Middle = 0.83697`.
 - **Pre-step**: Inspect `git status` and commit the reviewed `T12` working tree first before editing files for `T13`.

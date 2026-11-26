@@ -318,6 +318,101 @@ class TestTempoCycles(unittest.TestCase):
                     self.assertIn("p_med", matrix)
 
 
+class TestCategoryCycles(unittest.TestCase):
+    def setUp(self) -> None:
+        self.targets = pd.DataFrame(
+            {"customer_id": [2, 1, 3, 4], "scoring_date": ["2022-05-01"] * 4}
+        )
+        self.products = pd.DataFrame({
+            "product_id": [100, 101, 102, 103],
+            "category": ["CLOTHES", "FOOTWEAR", "ACCESSORIES", "HOME"],
+            "category2": ["TOPS", "SHOES", "BAGS", "DECOR"],
+            "brand": ["A", "B", "C", "D"],
+            "gender_product": ["WOMEN"] * 4,
+        })
+        ages = pd.DataFrame([
+            (1, 15, 143, 101),
+            (1, 11, 100, 100),
+            (1, 16, 29, 101),
+            (1, 17, 424, 102),
+            (1, 18, 10, 102),
+            (1, 12, 0, 100),
+            (1, 12, 0, 100),  # Two items in a single category and basket.
+            (1, 13, 0, 100),  # A recurring category with multiple baskets on one day.
+            (1, 19, -1, 103),  # After the cutoff.
+            (2, 20, 180, 101),
+            (3, 30, 1, 101),
+            (3, 31, 1, 101),
+        ], columns=["customer_id", "order_id", "age", "product_id"])
+        cutoff = pd.Timestamp("2022-04-17")
+        self.orders = ages.assign(
+            order_date=cutoff - pd.to_timedelta(ages.pop("age"), unit="D"),
+            paid_price=100.0,
+            loyalty_percent=0.0,
+            discount_percent=0.0,
+        )
+
+    def _build(self, orders):
+        matrix, meta = build_feature_matrix(self.targets, orders, self.products, ["cat_cycles"])
+        return matrix.set_axis(self.targets["customer_id"]), meta
+
+    def test_category_phases_cutoff_and_sparse_histories(self) -> None:
+        matrix, meta = self._build(self.orders)
+        filtered, _ = self._build(self.orders.loc[self.orders["order_id"].ne(19)])
+        empty, _ = self._build(self.orders.iloc[:0])
+        pd.testing.assert_frame_equal(matrix, filtered)
+        pd.testing.assert_index_equal(matrix.columns, empty.columns)
+        self.assertEqual(meta["audit"]["rows_dropped_future_leak"], 1)
+        self.assertEqual(matrix.shape, (4, 149))
+        self.assertTrue(matrix.dtypes.eq(np.dtype("float32")).all())
+        self.assertFalse(np.isinf(matrix.to_numpy()).any())
+        expected = {
+            "cc_cl_gmed": 50, "cc_cl_rec": 14, "cc_cl_cnt": 3, "cc_cl_pmed": 36,
+            "cc_cl_dmed": -50, "cc_cl_p365": 36, "cc_fw_pmed": 71,
+            "cc_ac_p2med": 804, "ccu_cl_pmed": 86, "ccu_cl_dmed": -100,
+            "cat_n_rep": 3, "cat_closest_pmed": 36, "cat_dom_pmean": 36, "cat_rec_pmed": 36,
+            "cat_cnt_core": 1, "cat_min_dist_core": 0, "cat_cnt_in_zone": 2,
+            "cat_frac_in_zone": 2 / 3, "cat_wmean_pmed": (36 * 3 + 71 * 2 + 390 * 2) / 7,
+            "catu_dom_gmed": 100, "catu_rec_gmed": 100, "catu_cnt_in_zone": 2,
+            "last_is_dom_cat": 1, "cat_active_90d": 3, "ov_plus_cat_in_zone": 3,
+            "ov_and_cat_zone0": 0,
+        }
+        for feature, value in expected.items():
+            with self.subTest(feature=feature):
+                self.assertAlmostEqual(float(matrix.loc[1, feature]), value, delta=1e-5)
+        self.assertTrue(np.isnan(matrix.loc[1, "cc_ac_p365"]))
+        self.assertTrue(np.isnan(matrix.loc[1, "cc_hm_pmed"]))
+        self.assertEqual(matrix.loc[2, "cat_n_rep"], 0)
+        self.assertEqual(matrix.loc[2, "cat_active_90d"], 0)
+        self.assertEqual(matrix.loc[2, "cat_active_180d"], 1)
+        self.assertTrue(np.isnan(matrix.loc[2, "cc_fw_cnt"]))
+        self.assertEqual(matrix.loc[2, "ov_and_cat_zone0"], 1)
+        self.assertEqual(matrix.loc[4, "last_is_dom_cat"], 0)
+
+    def test_unique_dates_collapse_same_day_baskets(self) -> None:
+        matrix, _ = self._build(self.orders)
+        without_second_basket, _ = self._build(self.orders.loc[self.orders["order_id"].ne(13)])
+        date_cols = matrix.columns.str.startswith(("catu_", "ccu_"))
+        pd.testing.assert_frame_equal(matrix.loc[:, date_cols], without_second_basket.loc[:, date_cols])
+        self.assertEqual(without_second_basket.loc[1, "cc_cl_pmed"], matrix.loc[1, "ccu_cl_pmed"])
+        self.assertNotEqual(matrix.loc[1, "cc_cl_pmed"], matrix.loc[1, "ccu_cl_pmed"])
+        self.assertEqual(matrix.loc[1, "cc_fw_pmed"], matrix.loc[1, "ccu_fw_pmed"])
+        self.assertEqual(matrix.loc[3, "cc_fw_pmed"], -15)
+        self.assertEqual(matrix.loc[3, "cc_fw_dgt0"], 1)
+        self.assertTrue(np.isnan(matrix.loc[3, "ccu_fw_pmed"]))
+        self.assertEqual(matrix.loc[3, "catu_all_dgt0"], 0)
+
+    def test_disjoint_from_both_t13_stacks(self) -> None:
+        for catalog in ("catalog_deep_num", "catalog_deep"):
+            blocks = ["rfm", "temporal", "catalog", "sessions_core", "pricing_category", catalog, "tempo_cycles"]
+            with self.subTest(catalog=catalog):
+                base, _ = build_feature_matrix(self.targets, self.orders, self.products, blocks)
+                combined, _ = build_feature_matrix(self.targets, self.orders, self.products, [*blocks, "cat_cycles"])
+                pd.testing.assert_frame_equal(base, combined[base.columns])
+                self.assertTrue(combined.columns.is_unique)
+                self.assertEqual(combined.shape[1] - base.shape[1], 149)
+
+
 class TestPricingCategory(unittest.TestCase):
     def test_pricing_features_and_cohort_isolation(self) -> None:
         targets = pd.DataFrame(
