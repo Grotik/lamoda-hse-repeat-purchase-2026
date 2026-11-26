@@ -6,8 +6,9 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from scipy.special import expit
+from scipy.special import expit, logit
 from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.model_selection import StratifiedKFold
 
 from src.metrics import ap_at_k
 from src.models.base import BaseModel
@@ -173,6 +174,87 @@ class LightGBMModel(BaseModel):
             index=feature_names,
             name="gain",
         ).sort_values(ascending=False)
+
+
+class TwoStageTopReranker(BaseModel):
+    """Cross-fit a broad classifier and fit a second model on its top candidates."""
+
+    name = "lgb_top45"
+
+    def __init__(self, params: dict[str, Any] | None = None, seed: int = 42) -> None:
+        super().__init__(params, seed)
+        self._stage1: list[LightGBMModel] = []
+        self._stage2: LightGBMModel | None = None
+
+    def _predict_stage1(self, X: pd.DataFrame) -> np.ndarray:
+        return np.mean([model.predict_proba(X) for model in self._stage1], axis=0)
+
+    def fit(
+        self,
+        X_train: pd.DataFrame,
+        y_train: np.ndarray,
+        X_val: pd.DataFrame | None = None,
+        y_val: np.ndarray | None = None,
+        cat_cols: list[str] | None = None,
+    ) -> "TwoStageTopReranker":
+        if (X_val is None) != (y_val is None):
+            raise ValueError("Reranker validation requires both features and labels.")
+        self._stage1 = []
+        self._stage2 = None
+        y_train = np.asarray(y_train)
+        p1_train = np.empty(len(X_train), dtype=np.float64)
+        folds = StratifiedKFold(n_splits=3, shuffle=True, random_state=self.seed)
+        stage1_params = {"n_estimators": 600, **self.params.get("stage1_params", {})}
+        for fold, (inner_train, inner_holdout) in enumerate(folds.split(X_train, y_train)):
+            model = LightGBMModel(stage1_params, seed=self.seed + fold)
+            # The held-out rows and labels do not participate in this model's fit or iteration selection.
+            model.fit(X_train.iloc[inner_train], y_train[inner_train], cat_cols=cat_cols)
+            p1_train[inner_holdout] = model.predict_proba(X_train.iloc[inner_holdout])
+            self._stage1.append(model)
+
+        threshold = np.quantile(p1_train, 0.55)
+        train_candidates = p1_train >= threshold
+        candidate_labels = y_train[train_candidates]
+        if np.unique(candidate_labels).size < 2:
+            return self
+
+        candidate_validation = {}
+        if X_val is not None and y_val is not None and len(X_val):
+            valid_candidates = self._predict_stage1(X_val) >= threshold
+            if valid_candidates.any():
+                candidate_validation = {
+                    "X_val": X_val.iloc[valid_candidates], "y_val": np.asarray(y_val)[valid_candidates]
+                }
+        stage2_params = {
+            "learning_rate": 0.02,
+            "num_leaves": 31,
+            "min_child_samples": 80,
+            "colsample_bytree": 0.5,
+            "subsample": 0.8,
+            "reg_alpha": 2.0,
+            "reg_lambda": 10.0,
+            "n_estimators": 2000,
+            **self.params.get("stage2_params", {}),
+        }
+        self._stage2 = LightGBMModel(stage2_params, seed=self.seed)
+        self._stage2.fit(
+            X_train.iloc[train_candidates], candidate_labels, cat_cols=cat_cols, **candidate_validation
+        )
+        return self
+
+    def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
+        assert self._stage1, "Model must be fitted before predict_proba."
+        p1 = self._predict_stage1(X)
+        if self._stage2 is None:
+            return np.clip(p1, 1e-15, 1.0 - 1e-15)
+        p2 = self._stage2.predict_proba(X)
+        return expit(0.5 * logit(np.clip(p1, 1e-15, 1.0 - 1e-15))
+                     + 0.5 * logit(np.clip(p2, 1e-15, 1.0 - 1e-15)))
+
+    def get_feature_importance(self, feature_names: list[str]) -> pd.Series | None:
+        if self._stage2 is not None:
+            return self._stage2.get_feature_importance(feature_names)
+        return None
 
 
 def _cohort_query_order(

@@ -27,15 +27,6 @@ Shared task queue for coordinating work on **Lamoda HSE Repeat Purchase 2026**.
 
 ## Active Queue
 
-### [T11] Non-Tree Diversity: Regularized Neural MLP / Sequence Model + Final Nested-CV Meta-Ensemble
-- **Status**: `TODO`
-- **Owner**: Codex
-- **Depends on**: `T10`
-- **Goal**: Add genuine non-tree diversity (PyTorch Tabular ResNet + Order-Sequence GRU on GTX 1650, OR scikit-learn Quantile+MLP/Logistic+TF-IDF if torch install is skipped) + out-of-month nested ensemble weight optimization & final 2 Kaggle submission candidates (1 max-CV ensemble + 1 conservative/drift-protected ensemble).
-- **Instructions**: _Architect will finalize exact spec after reviewing T10 results._
-
----
-
 ## Completed / Reviewed Archive
 
 ### [T01]–[T07] Foundation, Baselines, `sessions`, `pricing_category`, `cohort_norm`, `catalog_deep` — `DONE`
@@ -57,3 +48,10 @@ Shared task queue for coordinating work on **Lamoda HSE Repeat Purchase 2026**.
 - Clean `XGBRankModel` and `CatBoostRankModel` wrappers added (16/16 unit tests pass, cohort-pure queries verified).
 - `rank_cat_qsm_v1` (`0.71134`, `0.0` ties, `corr=0.879` with `rank_lgb`) and `tuned_lgb_ms3_combo_v1` (`0.72128`, `0.71438` Mar) converged cleanly and boosted `PR-AUC` to `0.75875`.
 - `rank_lgb_xendcg_ms3_v1` (`0.4607`, `83.6%` ties) and `rank_xgb_ndcg_ms3_v1` (`0.5864`, `78.3%` ties) collapsed due to premature ~5-tree `NDCG` early stopping — addressed in `T11` (`lambdarank` + `rank:pairwise`/`map@100`).
+
+### [T11] Multi-Stack `LambdaRank`, Two-Stage Top-45% Reranker & `MLP` — `DONE` (MAJOR BREAKTHROUGH)
+- Clean, leak-free `TwoStageTopReranker` (`lgb_top45`) and `TabularMLPModel` (`mlp`); 20/20 unit tests pass.
+- **`stage2_top45_lgb_ms3_v1`**: **`0.722912` CV (NEW BEST SINGLE MODEL!, `+0.00082`)**, **`0.711274` temporal_mar (`+0.00044`)**, `corr=0.9876`.
+- **`rank_lgb_sess_ms3_v1`**: **`0.719146` CV (`+0.00177` over prior ranker!)**, `PR-AUC 0.7486 (+0.0093)`, `0.0` ties.
+- `mlp_tabular_ms3_v1` (`0.6082`) and `rank_xgb_pair_ms3_v1` (`0.5936`) dropped cleanly after diagnostic verification.
+- Checkpoint ensemble **`submissions/blend_v3_07258.csv`** reached **`mean_monthly_ap20 = 0.725782`** (**`+0.00508` over baseline!**), Jan `0.73894` / Feb `0.71954` / Mar `0.71887`.

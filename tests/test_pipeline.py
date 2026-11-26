@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
+from scipy.special import expit, logit
 from sklearn.model_selection import StratifiedKFold
 
 from src.config import PipelinePaths
@@ -17,7 +18,7 @@ from src.experiment import _ranking_fit_kwargs, run_experiment
 from src.features.infold import InFoldCatalogTransformer
 from src.features.registry import build_feature_matrix
 from src.metrics import ap_at_k, evaluate_predictions, top_k_tie_ratio
-from src.models.gbdt import _cohort_query_order
+from src.models.gbdt import LightGBMModel, _cohort_query_order
 from src.models.registry import create_model
 from src.submission import validate_submission
 
@@ -600,6 +601,99 @@ class TestCohortRankers(unittest.TestCase):
             groups = np.diff(np.r_[0, starts, len(group_ids)])
             np.testing.assert_array_equal(group_ids, np.repeat(np.arange(len(groups)), groups))
             self._assert_cohort_pure(call.args[0].index.to_numpy(), groups, rows)
+
+    def test_xgboost_ranker_honors_pairwise_and_map_overrides(self) -> None:
+        model = self._fit_and_check("xgb_rank", {
+            "objective": "rank:pairwise", "eval_metric": "map@100",
+            "n_jobs": 2, "n_estimators": 16, "early_stopping_rounds": 4,
+            "colsample_bytree": 1.0, "min_child_weight": 1, "reg_alpha": 0.0,
+        })
+        self.assertEqual(model.model.get_xgb_params()["objective"], "rank:pairwise")
+        self.assertIn("map@100", model.model.evals_result()["validation_0"])
+
+
+class TestMLPAndTopReranker(unittest.TestCase):
+    mlp_params = {"hidden_layer_sizes": (8,), "batch_size": 16, "max_iter": 12,
+                  "n_iter_no_change": 2, "tol": 0.1}
+    top_params = {
+        "stage1_params": {"n_estimators": 8, "min_child_samples": 4, "n_jobs": 2},
+        "stage2_params": {"n_estimators": 8, "min_child_samples": 4, "n_jobs": 2},
+    }
+
+    def setUp(self) -> None:
+        rng = np.random.default_rng(92)
+        self.features = pd.DataFrame(rng.normal(size=(216, 3)), columns=["recency", "spend", "orders"])
+        self.labels = (self.features["recency"] + rng.normal(size=len(self.features)) > 0).to_numpy(dtype=np.int64)
+
+    def _assert_valid_scores(self, scores, n_rows):
+        self.assertEqual(scores.shape, (n_rows,))
+        self.assertEqual(scores.dtype, np.float64)
+        self.assertTrue(np.isfinite(scores).all() and ((scores > 0) & (scores < 1)).all())
+
+    def test_mlp_preprocessing_stays_inside_outer_training(self) -> None:
+        features = self.features.assign(brand=pd.Categorical(["a", "b"] * 108))
+        features.loc[0, "recency"] = np.inf
+        features.loc[1, "spend"] = -np.inf
+        features.loc[2, "orders"] = np.nan
+        train, valid = features.iloc[:180], features.iloc[180:]
+        altered = valid.assign(spend=1e9, orders=-1e9)
+        first = create_model("mlp", self.mlp_params).fit(train, self.labels[:180], valid, self.labels[180:])
+        second = create_model("mlp", self.mlp_params).fit(train, self.labels[:180], altered, 1 - self.labels[180:])
+        expected = np.nanmedian(train.select_dtypes("number").replace([np.inf, -np.inf], np.nan), axis=0)
+        np.testing.assert_allclose(first.model.named_steps["simpleimputer"].statistics_, expected)
+        scores = first.predict_proba(valid)
+        self._assert_valid_scores(scores, len(valid))
+        np.testing.assert_array_equal(scores, second.predict_proba(valid.drop(columns="brand")))
+        transformed = first.model[:-1].transform(altered.select_dtypes("number").to_numpy(dtype=np.float32))
+        self.assertTrue(np.isfinite(transformed).all() and (np.abs(transformed) <= 5.0).all())
+
+    def test_top45_cross_fits_stage1_and_passes_only_candidates_to_stage2(self) -> None:
+        train, valid = self.features.iloc[:180], self.features.iloc[180:]
+        target, val_target = self.labels[:180], self.labels[180:]
+        model = create_model("lgb_top45", self.top_params)
+        with patch.object(LightGBMModel, "fit", autospec=True, side_effect=LightGBMModel.fit) as fit:
+            model.fit(train, target, valid, val_target)
+        self.assertEqual(fit.call_count, 4)
+        inner = StratifiedKFold(n_splits=3, shuffle=True, random_state=42)
+        p1_train = np.zeros(len(train))
+        for call, (fit_idx, held_idx) in zip(fit.call_args_list[:3], inner.split(train, target)):
+            base_model, fit_features, fit_y = call.args
+            pd.testing.assert_frame_equal(fit_features, train.iloc[fit_idx])
+            np.testing.assert_array_equal(fit_y, target[fit_idx])
+            self.assertNotIn("X_val", call.kwargs)
+            self.assertNotIn("y_val", call.kwargs)
+            p1_train[held_idx] = base_model.predict_proba(train.iloc[held_idx])
+
+        threshold = np.quantile(p1_train, 0.55)
+        p1_val = np.mean([base.predict_proba(valid) for base in model._stage1], axis=0)
+        stage2, selected_features, selected_labels = fit.call_args.args
+        pd.testing.assert_frame_equal(selected_features, train.iloc[p1_train >= threshold])
+        np.testing.assert_array_equal(selected_labels, target[p1_train >= threshold])
+        pd.testing.assert_frame_equal(fit.call_args.kwargs["X_val"], valid.iloc[p1_val >= threshold])
+        np.testing.assert_array_equal(fit.call_args.kwargs["y_val"], val_target[p1_val >= threshold])
+        scores = model.predict_proba(valid)
+        self._assert_valid_scores(scores, len(valid))
+        np.testing.assert_allclose(scores, expit(0.5 * logit(p1_val) + 0.5 * logit(stage2.predict_proba(valid))))
+
+    def test_both_models_complete_synthetic_cv_and_temporal_holdout(self) -> None:
+        train = pd.DataFrame({"customer_id": np.arange(180), "target": self.labels[:180],
+                              "scoring_date": np.repeat(["2022-01-01", "2022-02-01", "2022-03-01"], 60)})
+        test = pd.DataFrame({"customer_id": np.arange(180, 216), "scoring_date": "2022-04-01"})
+        for model_name, params in (("mlp", self.mlp_params), ("lgb_top45", self.top_params)):
+            with self.subTest(model=model_name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                paths = PipelinePaths(
+                    data_dir=root, cache_dir=root / "cache", experiments_dir=root / "experiments",
+                    oof_dir=root / "oof", preds_dir=root / "preds", submissions_dir=root / "submissions",
+                )
+                result = run_experiment(
+                    model_name, train, test, test[["customer_id"]].assign(score=0.5),
+                    self.features.iloc[:180], self.features.iloc[180:],
+                    model_name=model_name, model_params=params, n_splits=3, paths=paths,
+                )
+                self._assert_valid_scores(result.oof_preds, len(train))
+                self._assert_valid_scores(result.test_preds, len(test))
+                self.assertTrue(np.isfinite(result.temporal_mar_ap20))
 
 
 class TestEndToEndSmoke(unittest.TestCase):

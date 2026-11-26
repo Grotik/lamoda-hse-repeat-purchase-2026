@@ -11,15 +11,19 @@ from src.models.gbdt import (
     HistGBDTModel,
     LightGBMModel,
     LightGBMRankModel,
+    TwoStageTopReranker,
     XGBRankModel,
     XGBoostModel,
 )
+from src.models.neural import TabularMLPModel
 
 
 MODEL_REGISTRY: dict[str, type[BaseModel]] = {
     "histgbdt": HistGBDTModel,
     "lightgbm": LightGBMModel,
     "lgb_rank": LightGBMRankModel,
+    "lgb_top45": TwoStageTopReranker,
+    "mlp": TabularMLPModel,
     "catboost": CatBoostModel,
     "cat_rank": CatBoostRankModel,
     "xgboost": XGBoostModel,
