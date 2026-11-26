@@ -675,6 +675,31 @@ class TestMLPAndTopReranker(unittest.TestCase):
         self._assert_valid_scores(scores, len(valid))
         np.testing.assert_allclose(scores, expit(0.5 * logit(p1_val) + 0.5 * logit(stage2.predict_proba(valid))))
 
+    def test_top35_candidate_quantile_and_custom_stage2_weight(self) -> None:
+        train, valid = self.features.iloc[:180], self.features.iloc[180:]
+        model = create_model("lgb_top45", {"candidate_quantile": 0.65, "stage2_weight": 0.25})
+
+        def stage1_scores(features):
+            return (features.index.to_numpy() + 1) / (len(self.features) + 1)
+
+        def predict(base_model, features):
+            if base_model is model._stage2:
+                return np.full(len(features), 0.7)
+            return stage1_scores(features)
+
+        with (
+            patch.object(LightGBMModel, "fit", autospec=True) as fit,
+            patch.object(LightGBMModel, "predict_proba", autospec=True, side_effect=predict),
+        ):
+            model.fit(train, self.labels[:180], valid, self.labels[180:])
+            self.assertEqual(fit.call_count, 4)
+            pd.testing.assert_frame_equal(fit.call_args.args[1], train.tail(63))
+            np.testing.assert_array_equal(fit.call_args.args[2], self.labels[117:180])
+            scores = model.predict_proba(valid)
+
+        expected = expit(0.75 * logit(stage1_scores(valid)) + 0.25 * logit(0.7))
+        np.testing.assert_allclose(scores, expected)
+
     def test_both_models_complete_synthetic_cv_and_temporal_holdout(self) -> None:
         train = pd.DataFrame({"customer_id": np.arange(180), "target": self.labels[:180],
                               "scoring_date": np.repeat(["2022-01-01", "2022-02-01", "2022-03-01"], 60)})

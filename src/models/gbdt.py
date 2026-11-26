@@ -183,6 +183,12 @@ class TwoStageTopReranker(BaseModel):
 
     def __init__(self, params: dict[str, Any] | None = None, seed: int = 42) -> None:
         super().__init__(params, seed)
+        self._candidate_quantile = float(self.params.get("candidate_quantile", 0.55))
+        self._stage2_weight = float(self.params.get("stage2_weight", 0.5))
+        if not 0.0 <= self._candidate_quantile <= 1.0:
+            raise ValueError("candidate_quantile must be between 0 and 1.")
+        if not 0.0 <= self._stage2_weight <= 1.0:
+            raise ValueError("stage2_weight must be between 0 and 1.")
         self._stage1: list[LightGBMModel] = []
         self._stage2: LightGBMModel | None = None
 
@@ -212,7 +218,7 @@ class TwoStageTopReranker(BaseModel):
             p1_train[inner_holdout] = model.predict_proba(X_train.iloc[inner_holdout])
             self._stage1.append(model)
 
-        threshold = np.quantile(p1_train, 0.55)
+        threshold = np.quantile(p1_train, self._candidate_quantile)
         train_candidates = p1_train >= threshold
         candidate_labels = y_train[train_candidates]
         if np.unique(candidate_labels).size < 2:
@@ -248,8 +254,9 @@ class TwoStageTopReranker(BaseModel):
         if self._stage2 is None:
             return np.clip(p1, 1e-15, 1.0 - 1e-15)
         p2 = self._stage2.predict_proba(X)
-        return expit(0.5 * logit(np.clip(p1, 1e-15, 1.0 - 1e-15))
-                     + 0.5 * logit(np.clip(p2, 1e-15, 1.0 - 1e-15)))
+        p1_logit = logit(np.clip(p1, 1e-15, 1.0 - 1e-15))
+        p2_logit = logit(np.clip(p2, 1e-15, 1.0 - 1e-15))
+        return expit((1.0 - self._stage2_weight) * p1_logit + self._stage2_weight * p2_logit)
 
     def get_feature_importance(self, feature_names: list[str]) -> pd.Series | None:
         if self._stage2 is not None:
