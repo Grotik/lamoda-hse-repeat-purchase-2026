@@ -207,6 +207,117 @@ class TestSessionsRhythm(unittest.TestCase):
         )
 
 
+class TestTempoCycles(unittest.TestCase):
+    def setUp(self) -> None:
+        self.targets = pd.DataFrame(
+            {"customer_id": [2, 1, 3, 4], "scoring_date": ["2022-05-01"] * 4}
+        )
+        cutoff = pd.Timestamp("2022-04-17")
+        self.orders = pd.DataFrame(
+            [
+                (1, 10, 400, 100, 100, 0, 0),
+                (1, 11, 110, 100, 72, 10, 20),
+                (1, 12, 50, 101, 80, 20, 0),
+                (1, 13, 0, 100, 45, 10, 50),
+                (1, 13, 0, 102, 50, 10, 0),
+                (1, 14, -1, 101, 1000, 30, 80),
+                (2, 20, 100, 101, 20, 0, 0),
+                (2, 20, 100, 101, 20, 0, 0),
+                (4, 40, 0, 100, 30, 0, 0),
+                (4, 41, 0, 102, 40, 0, 0),
+            ],
+            columns=[
+                "customer_id", "order_id", "age", "product_id", "paid_price",
+                "loyalty_percent", "discount_percent",
+            ],
+        )
+        self.orders["order_date"] = cutoff - pd.to_timedelta(self.orders.pop("age"), unit="D")
+        self.products = pd.DataFrame(
+            {
+                "product_id": [100, 101, 102],
+                "brand": ["A", "B", "C"],
+                "category": ["CLOTHES", "FOOTWEAR", "CLOTHES"],
+                "category2": ["TOPS", "SHOES", "TOPS"],
+                "gender_product": ["WOMEN"] * 3,
+            }
+        )
+
+    def test_signed_cycles_behavior_and_cutoff(self) -> None:
+        def build(orders):
+            return build_feature_matrix(self.targets, orders, self.products, ["tempo_cycles"])
+
+        matrix, meta = build(self.orders)
+        without_future, _ = build(self.orders.loc[self.orders["order_id"].ne(14)])
+        empty, _ = build(self.orders.iloc[:0])
+        self.assertEqual(meta["audit"]["rows_dropped_future_leak"], 1)
+        pd.testing.assert_frame_equal(matrix, without_future)
+        pd.testing.assert_index_equal(matrix.columns, empty.columns)
+        self.assertEqual(matrix.shape, (4, 54))
+        self.assertTrue(matrix.dtypes.eq(np.dtype("float32")).all())
+        self.assertFalse(np.isinf(matrix.to_numpy()).any())
+
+        features = matrix.set_axis(self.targets["customer_id"])
+        base_sum = 400 + 50 / 0.9
+        expected = {
+            "p_med": 46, "d_med": -60, "p_mean": 400 / 3 - 14,
+            "p_q25": 41, "p_q75": 161, "p_m3": 46, "p_365": 41,
+            "p_2med": 106, "p_3med": 166, "phase_med": 14 / 60,
+            "n_cycles_90": 90 / 61, "p_med_abs45": 1, "p_med_dist_core": 0,
+            "p_med_in_core": 1, "p_med_in_dead": 0, "pure_x_p_med": -999,
+            "n_cat_all": 2, "dom_cat_item_share": 0.8, "cat_hhi": 0.8**2 + 0.2**2,
+            "dom_cat_ord_share": 0.75, "dom_cat_spend_share": 267 / 347,
+            "dom_share_x_in_core": 0.8, "active_m6": 3, "active_m12": 3, "active_m24": 4,
+            "active_m6_ratio": 0.5, "loy_gain_from_first": 10, "loy_drop_from_max": 10,
+            "loy_nz_ord_share": 0.75, "tryon_ratio_mean": 1.25, "tryon_ratio_max": 2,
+            "prod_repeat_cnt": 1, "true_bp_sum": base_sum, "true_eff_disc": 1 - 347 / base_sum,
+        }
+        for feature, value in expected.items():
+            with self.subTest(feature=feature):
+                self.assertAlmostEqual(float(features.loc[1, feature]), value, delta=3e-5)
+        self.assertTrue(np.isnan(features.loc[2, "p_med"]))
+        self.assertEqual(features.loc[2, "has_prod_rep"], 0)
+        self.assertEqual(features.loc[3, "active_m24"], 0)
+        self.assertEqual(features.loc[4, "p_med"], -14)
+        self.assertEqual(features.loc[4, "p_med_in_lag"], 1)
+        self.assertEqual(features.loc[4, "g_med_x_in_lag"], 0)
+        self.assertTrue(np.isnan(features.loc[4, "phase_med"]))
+        self.assertTrue(np.isnan(features.loc[4, "p_med_over_g_med"]))
+
+    def test_window_boundary_indicators(self) -> None:
+        phases = np.array([-14, 0, 1, 20, 21, 70, 71, 89, 90, 104, 105])
+        customers = np.arange(len(phases))
+        cutoff = pd.Timestamp("2022-04-17")
+        targets = pd.DataFrame({"customer_id": customers, "scoring_date": ["2022-05-01"] * len(phases)})
+        orders = pd.DataFrame(
+            {
+                "customer_id": np.tile(customers, 2),
+                "order_id": np.arange(2 * len(phases)),
+                "order_date": np.r_[cutoff - pd.to_timedelta(phases + 14, unit="D"),
+                                    np.repeat(cutoff.to_datetime64(), len(phases))],
+                "product_id": 100,
+                "paid_price": 10,
+                "loyalty_percent": 0,
+                "discount_percent": 0,
+            }
+        )
+        matrix, _ = build_feature_matrix(targets, orders, self.products, ["tempo_cycles"])
+        np.testing.assert_array_equal(matrix["p_med"], phases)
+        np.testing.assert_array_equal(matrix["p_med_in_lag"], np.isin(phases, [-14, 0]))
+        np.testing.assert_array_equal(matrix["p_med_in_win"], np.isin(phases, [1, 20, 21, 70, 71, 89, 90]))
+        np.testing.assert_array_equal(matrix["pure_x_in_core"], np.isin(phases, [21, 70]))
+        np.testing.assert_array_equal(matrix["pure_x_in_dead"], np.isin(phases, [90, 104]))
+
+    def test_disjoint_from_clean_feature_blocks(self) -> None:
+        base = ["rfm", "temporal", "catalog", "pricing_category"]
+        for sessions in ("sessions_core", "sessions_rhythm"):
+            for catalog in ("catalog_deep", "catalog_deep_num"):
+                blocks = [*base, sessions, catalog, "tempo_cycles"]
+                with self.subTest(blocks=blocks):
+                    matrix, _ = build_feature_matrix(self.targets, self.orders, self.products, blocks)
+                    self.assertTrue(matrix.columns.is_unique)
+                    self.assertIn("p_med", matrix)
+
+
 class TestPricingCategory(unittest.TestCase):
     def test_pricing_features_and_cohort_isolation(self) -> None:
         targets = pd.DataFrame(

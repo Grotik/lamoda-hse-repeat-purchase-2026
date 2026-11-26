@@ -18,6 +18,7 @@ from src.features.cohort_norm import CohortNormFeatureBlock
 from src.features.pricing_category import PricingCategoryFeatureBlock
 from src.features.rfm import RFMFeatureBlock
 from src.features.sessions_rhythm import SessionsCoreFeatureBlock, SessionsRhythmFeatureBlock
+from src.features.tempo_cycles import TempoCyclesFeatureBlock
 from src.features.temporal import TemporalRhythmFeatureBlock
 
 
@@ -31,6 +32,7 @@ FEATURE_REGISTRY: dict[str, FeatureBlock] = {
     "cohort_norm": CohortNormFeatureBlock(),
     "catalog_deep": CatalogDeepFeatureBlock(),
     "catalog_deep_num": CatalogDeepNumericFeatureBlock(),
+    "tempo_cycles": TempoCyclesFeatureBlock(),
 }
 
 FORBIDDEN_FEATURE_COLS = {ID_COL, DATE_COL, TARGET_COL, "cutoff_date", "order_date"}
