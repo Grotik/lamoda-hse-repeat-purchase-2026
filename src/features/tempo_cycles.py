@@ -54,14 +54,15 @@ class TempoCyclesFeatureBlock:
         p_med, d_med = feats["p_med"], feats["d_med"]
         in_core = p_med.gt(20) & p_med.le(70)
         in_dead = p_med.ge(90) & p_med.lt(105)
-        in_lag = p_med.between(-14, 0)
+        in_lag = p_med.gt(-15.0) & p_med.le(0.0)
         feats["p_med_abs45"] = (p_med - 45).abs()
         feats["p_med_dist_core"] = (p_med - p_med.clip(20, 70)).abs()
         feats["p_med_in_win"] = p_med.gt(0) & p_med.le(90)
         feats["p_med_in_core"] = in_core
         feats["p_med_in_dead"] = in_dead
         feats["p_med_in_lag"] = in_lag
-        feats["d_med_gt0"] = d_med.gt(0)
+        feats["p_med_in_z15"] = p_med.gt(-15.0) & p_med.lt(105.0)
+        feats["d_med_ge1"] = d_med.ge(1.0)
         feats["p_med_over_g_med"] = p_med / positive_median
         feats["d_med_over_g_med"] = d_med / positive_median
         feats["g_med_x_in_lag"] = median.reindex(customers).where(in_lag, -1)

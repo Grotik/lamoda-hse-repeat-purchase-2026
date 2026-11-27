@@ -13,10 +13,11 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.config import N_FOLDS, PATHS, RANDOM_SEED
+from src.config import DATE_COL, ID_COL, N_FOLDS, PATHS, RANDOM_SEED
 from src.data import load_raw_data
 from src.experiment import run_experiment
 from src.features.infold import InFoldCatalogTransformer
+from src.features.infold_pair import InFoldCategoryPairTransformer
 from src.features.registry import build_feature_matrix, list_feature_blocks
 from src.models.registry import list_models
 
@@ -64,6 +65,10 @@ def parse_args() -> argparse.Namespace:
         help="Add fold-local smoothed target encoding and catalog TF-IDF/SVD features.",
     )
     parser.add_argument(
+        "--infold-pair", action="store_true",
+        help="Add fold-local customer-category pair model features.",
+    )
+    parser.add_argument(
         "--submit",
         action="store_true",
         help="Generate and validate submission CSV in submissions/<name>.csv.",
@@ -109,10 +114,17 @@ def main() -> None:
         else None
     )
     infold_catalog = None
-    if args.infold_catalog:
-        infold_catalog = InFoldCatalogTransformer(
-            pd.concat([ds.train, ds.test], ignore_index=True), ds.orders, ds.products
-        )
+    infold_pair = None
+    if args.infold_catalog or args.infold_pair:
+        keys = [ID_COL, DATE_COL]
+        all_targets = pd.concat([ds.train[keys], ds.test[keys]], ignore_index=True)
+        if args.infold_catalog:
+            infold_catalog = InFoldCatalogTransformer(all_targets, ds.orders, ds.products)
+        if args.infold_pair:
+            infold_pair = InFoldCategoryPairTransformer(
+                all_targets, ds.orders, ds.products,
+                cache_dir=PATHS.cache_dir / "infold_pair" if args.use_cache else None,
+            )
 
     print(f"[3/3] Running {args.folds}-fold CV + temporal check with model={args.model} (seeds={seed_list or [args.seed]}) ...")
     res = run_experiment(
@@ -133,6 +145,7 @@ def main() -> None:
         notes=args.notes,
         paths=PATHS,
         infold_catalog=infold_catalog,
+        infold_pair=infold_pair,
     )
 
     print("\n=== RESULTS ===")

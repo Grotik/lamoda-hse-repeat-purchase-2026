@@ -16,6 +16,7 @@ from src.config import PipelinePaths
 from src.data import prepare_customer_orders
 from src.experiment import _ranking_fit_kwargs, run_experiment
 from src.features.infold import InFoldCatalogTransformer
+from src.features.infold_pair import InFoldCategoryPairTransformer
 from src.features.registry import build_feature_matrix
 from src.metrics import ap_at_k, evaluate_predictions, top_k_tie_ratio
 from src.models.gbdt import LightGBMModel, _cohort_query_order
@@ -252,7 +253,7 @@ class TestTempoCycles(unittest.TestCase):
         self.assertEqual(meta["audit"]["rows_dropped_future_leak"], 1)
         pd.testing.assert_frame_equal(matrix, without_future)
         pd.testing.assert_index_equal(matrix.columns, empty.columns)
-        self.assertEqual(matrix.shape, (4, 54))
+        self.assertEqual(matrix.shape, (4, 55))
         self.assertTrue(matrix.dtypes.eq(np.dtype("float32")).all())
         self.assertFalse(np.isinf(matrix.to_numpy()).any())
 
@@ -411,6 +412,31 @@ class TestCategoryCycles(unittest.TestCase):
                 pd.testing.assert_frame_equal(base, combined[base.columns])
                 self.assertTrue(combined.columns.is_unique)
                 self.assertEqual(combined.shape[1] - base.shape[1], 149)
+
+    def test_exact_zone_and_cliff_in_both_cycle_views(self) -> None:
+        histories = [[2, 1, 1], [1, 1], [5, 3, 2], [4, 3, 2], [119, 0], [237, 118, 0]]
+        targets = pd.DataFrame({
+            "customer_id": np.arange(len(histories)), "scoring_date": ["2022-05-01"] * len(histories),
+        })
+        cutoff = pd.Timestamp("2022-04-17")
+        orders = pd.DataFrame([
+            (customer, customer * 10 + i, cutoff - pd.Timedelta(days=age))
+            for customer, ages in enumerate(histories)
+            for i, age in enumerate(ages)
+        ], columns=["customer_id", "order_id", "order_date"]).assign(
+            product_id=100, paid_price=1.0, loyalty_percent=0.0, discount_percent=0.0,
+        )
+        matrix, _ = build_feature_matrix(targets, orders, self.products, ["tempo_cycles", "cat_cycles"])
+        np.testing.assert_array_equal(matrix["p_med"], [-14.5, -15.0, -14.5, -15.0, 105.0, 104.5])
+        np.testing.assert_array_equal(matrix["p_med"], matrix["cc_cl_pmed"])
+        np.testing.assert_array_equal(matrix["p_med_in_lag"], [1, 0, 1, 0, 0, 0])
+        np.testing.assert_array_equal(matrix["p_med_in_z15"], [1, 0, 1, 0, 0, 1])
+        np.testing.assert_array_equal(matrix["d_med_ge1"], [0, 1, 0, 1, 0, 0])
+        np.testing.assert_array_equal(matrix["cc_cl_in_zone"], matrix["p_med_in_z15"])
+        np.testing.assert_array_equal(matrix["cc_cl_dgt0"], matrix["d_med_ge1"])
+        np.testing.assert_array_equal(matrix.loc[2:3, "ccu_cl_pmed"], [-14.5, -15.0])
+        np.testing.assert_array_equal(matrix.loc[2:3, "ccu_cl_dgt0"], [0, 1])
+        np.testing.assert_array_equal(matrix.loc[2:3, "catu_cnt_in_zone"], [1, 0])
 
 
 class TestPricingCategory(unittest.TestCase):
@@ -588,6 +614,24 @@ class TestCatalogDeep(unittest.TestCase):
         self.assertEqual(numeric.shape, (len(self.targets), 13))
         pd.testing.assert_frame_equal(numeric, full.select_dtypes("number"), check_exact=True)
 
+    def test_catalog_cats_contains_only_customer_local_string_categories(self) -> None:
+        matrix, _ = build_feature_matrix(self.targets, self.orders, self.products, ["catalog_cats"])
+        self.assertEqual(list(matrix.columns), [
+            "top1_brand", "top1_category", "top1_category2", "top1_gender_product",
+            "last_brand", "last_category2",
+        ])
+        self.assertTrue(all(isinstance(dtype, pd.CategoricalDtype) for dtype in matrix.dtypes))
+        self.assertTrue(all(isinstance(value, str) for col in matrix for value in matrix[col].cat.categories))
+        self.assertEqual(matrix.select_dtypes("number").shape[1], 0)
+        self.assertEqual(matrix.loc[2, "top1_category"], "ACCESSORIES")
+        self.assertEqual(matrix.loc[2, "top1_gender_product"], "MEN")
+        self.assertEqual(matrix.loc[2, "last_brand"], "BRAND_Y")
+        self.assertEqual(matrix.loc[2, "last_category2"], "HATS")
+        changed = self.orders.copy()
+        changed.loc[changed["customer_id"].ne(1), "product_id"] = 102
+        rebuilt, _ = build_feature_matrix(self.targets, changed, self.products, ["catalog_cats"])
+        pd.testing.assert_series_equal(matrix.loc[2], rebuilt.loc[2])
+
     def test_catalog_history_and_popularity_are_cohort_local(self) -> None:
         blocks = ["catalog_deep"]
         result, _ = build_feature_matrix(self.targets, self.orders, self.products, block_names=blocks)
@@ -717,6 +761,134 @@ class TestInFoldCatalog(unittest.TestCase):
         pd.testing.assert_frame_equal(
             va.filter(like="svd_"), changed_va.filter(like="svd_"), check_exact=True
         )
+
+
+class TestInFoldCategoryPair(unittest.TestCase):
+    def setUp(self) -> None:
+        self.targets = pd.DataFrame({
+            "customer_id": np.arange(34),
+            "scoring_date": pd.to_datetime(
+                np.repeat(["2022-01-01", "2022-02-01", "2022-03-01", "2022-04-01"], [10, 10, 10, 4])
+            ),
+            "target": np.arange(34) % 2,
+        })
+        self.products = pd.DataFrame({"product_id": [0, 1], "category": ["CLOTHES", "FOOTWEAR"]})
+        orders = [
+            (row.customer_id, 10 * row.customer_id, row.scoring_date - pd.Timedelta(days=14), 0)
+            for row in self.targets.itertuples(index=False)
+        ]
+        for row in self.targets.iloc[1::3].itertuples(index=False):
+            orders.extend([
+                (row.customer_id, 10 * row.customer_id + 1, row.scoring_date - pd.Timedelta(days=34), 0),
+                (row.customer_id, 10 * row.customer_id + 2, row.scoring_date - pd.Timedelta(days=43), 1),
+            ])
+        self.orders = pd.DataFrame(
+            orders, columns=["customer_id", "order_id", "order_date", "product_id"]
+        ).assign(paid_price=10.0, loyalty_percent=0.0, discount_percent=0.0)
+        small_model = patch.dict(
+            "src.features.infold_pair._MODEL_PARAMS", {"n_estimators": 8, "min_child_samples": 2, "n_jobs": 1},
+        )
+        self.addCleanup(small_model.stop)
+        small_model.start()
+
+    def _split(self):
+        train = self.targets.iloc[:24]
+        return train.customer_id, train.target.to_numpy(), self.targets.customer_id.iloc[24:30], self.targets.customer_id.iloc[30:]
+
+    def test_pair_cutoff_features_and_customer_grouped_inner_folds(self) -> None:
+        transformer = InFoldCategoryPairTransformer(self.targets, self.orders, self.products)
+        table = transformer.pair_table
+        self.assertEqual(set(table), set(
+            "cnt ucnt rec first gmed gmean gstd glast g365 sp_sum ni_sum ugmed pmed dmed upmed udmed "
+            "pmean p365 p2med dist45 dist_core in_z15 u_in_z15 in_core in_dead in_lag15 "
+            "dge1 udge1 cat_code ov_nord ov_ncat ov_rec ov_pmed cnt_share rec_diff".split()
+        ))
+        np.testing.assert_allclose(
+            table.loc[(1, "CLOTHES"), ["cnt", "ucnt", "rec", "gmed", "ov_nord", "ov_ncat", "ov_rec", "cnt_share", "rec_diff"]],
+            [2, 2, 14, 20, 3, 2, 14, 2 / 3, 0],
+        )
+        train, labels, valid, test = self._split()
+        with patch.object(transformer, "_predict_inner", wraps=transformer._predict_inner) as fit:
+            features = transformer.build_fold(train, labels, valid, test)
+        expected_splits = StratifiedKFold(n_splits=5, shuffle=True, random_state=42).split(train, labels)
+        self.assertEqual(fit.call_count, 5)
+        targets = pd.Series(labels, index=train)
+        for call, (tr, va) in zip(fit.call_args_list, expected_splits):
+            fit_rows, y_fit, held_rows, y_held, score_rows, _, _ = call.args
+            fit_ids = fit_rows.index.get_level_values("customer_id")
+            held_ids = held_rows.index.get_level_values("customer_id")
+            self.assertEqual(set(fit_ids), set(train.iloc[tr]))
+            self.assertEqual(set(held_ids), set(train.iloc[va]))
+            self.assertEqual(set(score_rows.index.get_level_values("customer_id")), set(valid) | set(test))
+            np.testing.assert_array_equal(y_fit, targets.loc[fit_ids])
+            np.testing.assert_array_equal(y_held, targets.loc[held_ids])
+
+        for frame, ids in zip(features, (train, valid, test)):
+            self.assertEqual(frame.shape, (len(ids), 16))
+            self.assertTrue(frame.dtypes.eq(np.dtype("float32")).all())
+            pd.testing.assert_index_equal(frame.index, pd.Index(ids))
+        sparse = features[0].loc[0]
+        self.assertTrue(np.isfinite(sparse.drop(["pair_rep_p_min", "pair_rep_p_mean"])).all())
+        self.assertEqual(sparse["pair_p_min"], sparse["pair_p_min2"])
+        self.assertEqual(sparse["pair_p_std"], 0.0)
+        self.assertTrue(np.isnan(sparse["pair_rep_p_min"]))
+
+        late = self.orders.iloc[:3].copy()
+        late["order_date"] += pd.Timedelta(days=1)
+        late["order_id"] += 1000
+        late["paid_price"] = 2000
+        changed = InFoldCategoryPairTransformer(
+            self.targets, pd.concat([self.orders, late], ignore_index=True), self.products,
+        )
+        pd.testing.assert_frame_equal(table, changed.pair_table)
+        for before, after in zip(features, changed.build_fold(train, labels, valid, test)):
+            pd.testing.assert_frame_equal(before, after)
+
+    def test_outer_validation_labels_and_fold_cache_are_isolated(self) -> None:
+        train, labels, valid, test = self._split()
+        altered = self.targets.copy()
+        altered.loc[24:, "target"] = 1 - altered.loc[24:, "target"]
+        with tempfile.TemporaryDirectory() as tmp:
+            transformer = InFoldCategoryPairTransformer(self.targets, self.orders, self.products, cache_dir=Path(tmp))
+            original = transformer.build_fold(train, labels, valid, test)
+            changed = InFoldCategoryPairTransformer(altered, self.orders, self.products)
+            for before, after in zip(original, changed.build_fold(train, labels, valid, test)):
+                pd.testing.assert_frame_equal(before, after)
+            cached = InFoldCategoryPairTransformer(altered, self.orders, self.products, cache_dir=Path(tmp))
+            with patch.object(cached, "_predict_inner", side_effect=AssertionError("Should use disk cache")):
+                for before, after in zip(original, cached.build_fold(train, labels, valid, test)):
+                    pd.testing.assert_frame_equal(before, after)
+            cached.build_fold(train, 1 - labels, valid, test)
+            cached.build_fold(train, labels, valid.iloc[::-1], test)
+            self.assertEqual(len(list(Path(tmp).glob("*.parquet"))), 3)
+
+    def test_pair_smoke_cv_reuses_features_across_seeds_and_checks_march(self) -> None:
+        train, test = self.targets.iloc[:30], self.targets.iloc[30:].reset_index(drop=True)
+        sample = test[["customer_id"]].assign(score=0.5)
+        transformer = InFoldCategoryPairTransformer(self.targets, self.orders, self.products)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            paths = PipelinePaths(
+                data_dir=root, cache_dir=root / "cache", experiments_dir=root / "experiments",
+                oof_dir=root / "oof", preds_dir=root / "preds", submissions_dir=root / "submissions",
+            )
+            with patch.object(transformer, "build_fold", wraps=transformer.build_fold) as build:
+                result = run_experiment(
+                    "pair_smoke", train, test, sample,
+                    pd.DataFrame({"base": np.arange(len(train))}), pd.DataFrame({"base": np.arange(len(test))}),
+                    model_name="histgbdt", model_params={"max_iter": 3, "min_samples_leaf": 2},
+                    n_splits=3, seeds=[42, 1024], paths=paths, infold_pair=transformer,
+                )
+            self.assertEqual(build.call_count, 4)
+            pd.testing.assert_series_equal(build.call_args.args[0], train.customer_id.iloc[:20])
+            np.testing.assert_array_equal(build.call_args.args[1], train.target.iloc[:20])
+            pd.testing.assert_series_equal(build.call_args.args[2], train.customer_id.iloc[20:])
+            log = pd.read_csv(paths.experiments_dir / "log.csv").iloc[0]
+            self.assertEqual(log["feature_blocks"], "infold_pair")
+            self.assertEqual(log["n_features"], 17)
+            self.assertTrue(np.isfinite(result.oof_preds).all())
+            self.assertTrue(np.isfinite(result.test_preds).all())
+            self.assertTrue(np.isfinite(result.temporal_mar_ap20))
 
 
 class TestCohortRankers(unittest.TestCase):

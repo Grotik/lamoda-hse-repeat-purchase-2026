@@ -25,7 +25,7 @@ _DATE_PIVOT_CATEGORIES = ("CLOTHES", "FOOTWEAR", "ACCESSORIES", "PERFUME & BEAUT
 
 
 def _in_zone(phase: pd.Series) -> pd.Series:
-    return phase.ge(-LAG_DAYS) & phase.lt(105)
+    return phase.gt(-(LAG_DAYS + 1)) & phase.lt(105.0)
 
 
 def _cycle_stats(events: pd.DataFrame) -> pd.DataFrame:
@@ -57,9 +57,9 @@ def _cycle_stats(events: pd.DataFrame) -> pd.DataFrame:
         in_core=pmed.gt(20) & pmed.le(70),
         in_win=pmed.gt(0) & pmed.le(90),
         in_dead=pmed.ge(90) & pmed.lt(105),
-        in_lag=pmed.between(-LAG_DAYS, 0),
+        in_lag=pmed.gt(-(LAG_DAYS + 1)) & pmed.le(0.0),
         in_zone=_in_zone(pmed),
-        dgt0=dmed.gt(0),
+        dgt0=dmed.ge(1.0),
     )
 
 

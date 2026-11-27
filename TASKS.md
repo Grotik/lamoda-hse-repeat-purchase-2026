@@ -29,6 +29,122 @@ Shared task queue for coordinating work on **Lamoda HSE Repeat Purchase 2026**.
 
 ## Completed / Reviewed Archive
 
+### [T15] Drift-Free Cleanup (`AdvAUC 0.995 -> 0.665`) + Exact `(-15, +105)` Boundary + Shared In-Fold `(customer, category)` Pair Sub-Model (`+0.015` March!) — `DONE`
+- **Pre-step**: Inspect `git status` and commit the reviewed `T14` working tree first (`src/features/cat_cycles.py`, `src/features/registry.py`, `tests/test_pipeline.py`, `experiments/log.csv`, `TASKS.md`, `T14` importance CSVs) before modifying files for `T15`.
+- **Forensic EDA Round-3 Breakthroughs (Trees-Only, All Verified on Strict Future March `Jan+Feb -> Mar`)**:
+  1. **Caught Severe Train-vs-Test Drift in `catalog_deep_num` (`Adversarial AUC = 0.9954 -> 0.6645`)**:
+     - `T14` 369 cols had Train-vs-Test Adversarial AUC = `0.9954` caused 100% by cohort-local floating-point aggregates in `catalog_deep_num` (`groupby(DATE_COL)` in `src/features/catalog_deep.py`, same fingerprint leak as `cohort_norm` — a major driver of the `0.7643` CV vs `0.7482` April LB gap!).
+     - Dropping `catalog_deep_num` (`F_CLEAN = rfm,temporal,catalog,sessions_core,pricing_category,tempo_cycles,cat_cycles`, `356` cols) slashed Train-vs-Test Adversarial AUC from **`0.9954` → `0.6645`** AND improved 1-seed March `L63` from `0.7568` → **`0.759019`** (`logloss = 0.44288`)!
+     - For `CatBoost`, keep only the 6 drift-free native string categorical columns (`catalog_cats`) without the 13 drifting cohort-local numeric columns.
+  2. **Exact Symmetric Boundary `(-15.0, +105.0)` & `dmed >= 1.0` (Half-Integer Bug Fix)**:
+     - Half-integer analysis (`even` number of gaps -> `d_med = +0.5`, `p_med = -14.5`) proved that `d_med == +0.5` is STILL on the LOW side (`y = 0.5155`, `T14 resid = -0.1248` overall, `-0.0779` per category), while `d_med == +1.0` (`p_med == -15.0`) jumps to `y = 0.7812` (`+26pp`!).
+     - Therefore the exact symmetric zone is **`p_med > -15.0` and `p_med < 105.0`** (`-(LAG_DAYS + 1)` to `90 + 15`), and the exact cliff indicator is **`d_med >= 1.0`** (`p_med <= -15.0`), NOT `d_med > 0` / `p_med >= -14`.
+  3. **Shared Nested In-Fold `(customer_id, category)` Pair Sub-Model (`+0.01463` on Strict Future March!)**:
+     - A flat 356-col customer tree struggles to compose the exact non-monotonic 5-regime curve across all 7 categories simultaneously.
+     - Training a **shared `(customer_id, category)` LightGBM strictly inside each outer fold** (with **5-fold customer-grouped inner StratifiedKFold** to produce leak-free OOF `p_pair` for outer `tr_idx`, and averaging the 5 inner models for outer `va_idx`/`test`) delivered a massive jump on strict future March (`Jan+Feb -> Mar`, 1-seed `L63`):
+       - `F_CLEAN` (`356` cols): `mar_ap20 = 0.759019`, `PR-AUC = 0.772456`, `ROC-AUC = 0.849443`, `logloss = 0.442877`.
+       - **`F_CLEAN + infold_pair` (`372` cols)**: **`mar_ap20 = 0.773653` (`+0.01463`!!)**, **`PR-AUC = 0.779162` (`+0.00671`)**, **`ROC-AUC = 0.851844` (`+0.00240`)**, **`logloss = 0.438214` (`-0.00466`)**!
+       - Even standalone `pair_p_min` alone (just 30 pair features!) scored `0.763473` on March, beating all 369 features of `T14`!
+     - **CRITICAL ABLATION CONSTRAINT (DO NOT VIOLATE)**: The pair model MUST use ONLY **4 minimal customer context features** (`ov_nord, ov_ncat, ov_rec, ov_pmed`) + `2` relative ratios (`cnt_share, rec_diff`). Passing 25 heavy customer features made `p_pair` constant across categories and dropped March from `0.7737` down to `0.7621`! Passing `0` customer features dropped March to `0.7598`. Keep the pair feature list strictly minimal as specified below.
+- **Deliverables**:
+  1. **Exact `(-15, +105)` Boundary Fix + Drift-Free `catalog_cats` Block**:
+     - In `src/features/tempo_cycles.py`: fix `in_lag = p_med.gt(-15.0) & p_med.le(0.0)`, add `p_med_in_z15 = p_med.gt(-15.0) & p_med.lt(105.0)` and `d_med_ge1 = d_med.ge(1.0)` (keeping `d_med_gt0` for backward test compatibility or updating unit test cleanly).
+     - In `src/features/cat_cycles.py`: update `_in_zone(phase)` to `phase.gt(-(LAG_DAYS + 1)) & phase.lt(105)`, `in_lag` to `pmed.gt(-(LAG_DAYS + 1)) & pmed.le(0)`, and `dgt0` (or add `dge1` and update `dgt0` semantics consistently) to **`dmed.ge(1.0)`** across both order-ID and unique-date views, and clear stale `cache/*.parquet` files so updated blocks rebuild cleanly!
+     - In `src/features/catalog_deep.py` & `src/features/registry.py`: add a drift-free `CatalogCatsFeatureBlock` (`name = "catalog_cats"`) emitting ONLY the 6 native string categorical columns (dominant `brand`, `category`, `category2`, `gender_product`, last-basket `brand`, `category2`) with ZERO `groupby(DATE_COL)` numeric aggregates.
+  2. **Implement `src/features/infold_pair.py` (`InFoldCategoryPairTransformer`)**:
+     - Initialized with `(targets_df, orders_df, products_df, lag_days=LAG_DAYS, n_inner_splits=5, seed=42, cache_dir: Path | None = None)`.
+     - Calls `prepare_customer_orders(..., lag_days=lag_days)` ONCE to guarantee strict `order_date <= scoring_date - 14d` across all train + test customers.
+     - Precomputes the `(customer_id, category)` pair table ONCE (all `(customer_id, category)` rows with `cnt >= 1`, `float32`) with ONLY these exact minimal features (~34 cols):
+       - Order-ID per-`(customer_id, category)` stats: `cnt` (`nunique` of `order_id` in category, using chronologically sorted `(customer_id, category, order_id)` events), `ucnt` (`nunique` of `order_date`), `rec` (`min(days_before_scoring)`), `first` (`max(days_before_scoring)`), `gmed`, `gmean`, `gstd`, `glast` (last gap), `g365` (median gap where prev `days_before_cutoff <= 365`), `sp_sum` (`sum(paid_price)`), `ni_sum` (`count` of items).
+       - Unique-date per-`(customer_id, category)` stat: `ugmed` (median gap across deduplicated `(customer_id, category, order_date)`).
+       - Phase & exact `(-15, +105)` boundary features: `pmed = gmed - rec`, `dmed = (rec - LAG_DAYS) - gmed`, `upmed = ugmed - rec`, `udmed = (rec - LAG_DAYS) - ugmed`, `pmean = gmean - rec`, `p365 = g365 - rec`, `p2med = 2*gmed - rec`, `dist45 = |pmed - 45|`, `dist_core = |pmed - clip(pmed, 20, 70)|`, `in_z15 = (pmed > -15) & (pmed < 105)`, `u_in_z15 = (upmed > -15) & (upmed < 105)`, `in_core = (pmed > 20) & (pmed <= 70)`, `in_dead = (pmed >= 90) & (pmed < 105)`, `in_lag15 = (pmed > -15) & (pmed <= 0)`, `dge1 = (dmed >= 1.0)`, `udge1 = (udmed >= 1.0)`, `cat_code` (deterministic integer code over sorted category vocabulary).
+       - Minimal customer context (STRICTLY ONLY these 4 + 2 relative cols): `ov_nord`, `ov_ncat`, `ov_rec`, `ov_pmed`, `cnt_share = cnt / ov_nord`, `rec_diff = rec - ov_rec`.
+     - `build_fold(train_ids, y_train, *score_ids) -> tuple[pd.DataFrame, ...]`:
+       - Maps `train_ids` -> `y_train` strictly inside the outer fold.
+       - Splits **unique `train_ids` customers** with `StratifiedKFold(n_splits=5, shuffle=True, random_state=self.seed)` so ALL `(customer_id, category)` rows of a customer stay strictly in the same inner fold (zero customer leakage!).
+       - Trains `LGBMClassifier(objective="binary", learning_rate=0.03, num_leaves=63, min_child_samples=50, subsample=0.8, subsample_freq=1, colsample_bytree=0.8, reg_alpha=1.0, reg_lambda=5.0, n_estimators=1500, random_state=self.seed + k, n_jobs=6, verbose=-1)` with `early_stopping(80)` on each inner fold's held-out customer pairs.
+       - Produces leak-free inner-OOF `p_pair` for `train_ids` and averages the 5 inner models' predictions for each `*score_ids` (`va_idx`, `test_df`).
+       - Aggregates `p_pair` (`p = clip(p_pair, 1e-6, 1 - 1e-6)`, `z = logit(p)`) to customer level (`16` `float32` cols, indexed by `customer_id`, reindexed to each requested ID sequence):
+         - `pair_p_min`, `pair_p_min2` (2nd smallest `p`, fallback `pair_p_min` when 1 cat), `pair_p_max`, `pair_p_mean`, `pair_p_std` (`0.0` when 1 cat), `pair_p_range` (`max - min`),
+         - `pair_logit_min`, `pair_logit_max`, `pair_logit_mean`, `pair_logit_sum`,
+         - `pair_logp_sum` (`sum(log(p))`), `pair_log1m_sum` (`sum(log(1 - p))`),
+         - `pair_dom_p` (`p` of dominant category: max `cnt`, tie-break min `rec`, lexical `category`),
+         - `pair_rec_p` (`p` of most-recent category: min `rec`, tie-break max `cnt`, lexical `category`),
+         - `pair_rep_p_min`, `pair_rep_p_mean` (`min`/`mean` of `p` restricted to repeated categories `cnt >= 2`, `NaN` when none).
+       - Optional disk caching when `cache_dir` is provided: key on deterministic SHA256 hash of `(train_ids, y_train, score_ids, config_version)` so all 7 outer models share the exact same fold-local leak-free pair features without recomputing 7×!
+  3. **Wire `--infold-pair` into `src/experiment.py` & `scripts/run_experiment.py`**:
+     - Add optional `infold_pair: InFoldCategoryPairTransformer | None = None` to `run_experiment()` (preserving `infold_catalog` for full backward compatibility).
+     - Compute `fold_pair_features[fold_idx]` once per outer fold (shared across all `--seeds` in that run), AND compute cleanly on the March temporal holdout (`tr_t_idx -> va_t_idx`) using ONLY Jan+Feb labels!
+     - Append `"infold_pair"` to `log_row["feature_blocks"]` when enabled.
+     - Add `--infold-pair` CLI flag in `scripts/run_experiment.py` (passing `cache_dir=PATHS.cache_dir / "infold_pair" if args.use_cache else None`).
+  4. **Unit Tests (`tests/test_pipeline.py`)**:
+     - Test exact `(-15, +105)` half-integer boundary (`d_med = 0.5` -> `in_zone=True, dge1=False`; `d_med = 1.0` -> `in_zone=False, dge1=True`).
+     - Test `catalog_cats` emits only the 6 string categorical columns and zero numeric cohort-local aggregates.
+     - Test `InFoldCategoryPairTransformer`: (a) 14-day cutoff enforcement (mutating orders after `scoring_date - 14d` produces identical outputs); (b) zero outer-fold label leakage (mutating `va_idx` labels has zero effect on `va_idx` features, and test features depend only on `tr_idx` labels); (c) sparse 1-order/1-category customers produce finite non-NaN main `pair_*` outputs; (d) `run_experiment(..., infold_pair=...)` smoke test passes.
+     - Run `.\.venv\Scripts\python.exe -m unittest discover -s tests -v` — all tests must pass!
+  5. **Run Drift-Free Multi-Seed (`--seeds 42,1024,2026`) Tree-Only Suite (`NO cohort_norm`, `NO catalog_deep_num`)**:
+     - Clean numeric stack: `F_CLEAN = rfm,temporal,catalog,sessions_core,pricing_category,tempo_cycles,cat_cycles` (`356` base cols + `16` `infold_pair` = `372` cols, `AdvAUC ~ 0.665`!).
+     - Clean CatBoost stack: `F_CLEAN_CAT = rfm,temporal,catalog,sessions_core,pricing_category,catalog_cats,tempo_cycles,cat_cycles` (`362` base cols + `16` `infold_pair` = `378` cols).
+     - Clear old `cache/` first, then run with `--use-cache --infold-pair --seeds 42,1024,2026`:
+       1. `lgb_pair_l63_ms3_v1`: `lightgbm` (`{"num_leaves": 63, "min_child_samples": 50, "colsample_bytree": 0.7, "learning_rate": 0.025, "reg_alpha": 1.0, "reg_lambda": 5.0}`) on `F_CLEAN`
+       2. `lgb_pair_l31_ms3_v1`: `lightgbm` (`{"num_leaves": 31, "min_child_samples": 50, "colsample_bytree": 0.7, "learning_rate": 0.025, "reg_alpha": 1.0, "reg_lambda": 5.0}`) on `F_CLEAN`
+       3. `stage2_top35_pair_ms3_v1`: `lgb_top45` (`{"candidate_quantile": 0.65, "stage1_params": {"num_leaves": 63, "min_child_samples": 50, "colsample_bytree": 0.7, "learning_rate": 0.025, "reg_alpha": 1.0, "reg_lambda": 5.0}, "stage2_params": {"num_leaves": 63, "min_child_samples": 50, "colsample_bytree": 0.7, "learning_rate": 0.02, "reg_alpha": 1.0, "reg_lambda": 5.0}}`) on `F_CLEAN`
+       4. `stage2_top45_pair_ms3_v1`: `lgb_top45` (same as above with `"candidate_quantile": 0.55`) on `F_CLEAN`
+       5. `xgb_pair_ms3_v1`: `xgboost` on `F_CLEAN`
+       6. `cat_pair_ms3_v1`: `catboost` on `F_CLEAN_CAT`
+       7. `rank_lgb_pair_ms3_v1`: `lgb_rank` (`{"query_size": 500, "eval_at": [100], "num_leaves": 63, "min_child_samples": 60, "colsample_bytree": 0.6}`) on `F_CLEAN`
+  6. **Blend & Validate Submission**:
+     - Blend the 7 `T15` multi-family tree models via `scripts/blend.py --mode cal_logit` -> save validated submission **`submissions/sub_pair_v1.csv`**. Verify `src.submission.validate_submission` passes with `0.0` ties and report both equal-weight and tuned-weight OOF CV (plus check Adversarial AUC of `F_CLEAN` train vs test if convenient).
+- **Acceptance**:
+  - Major improvement over `T14` (`0.76350` best single CV / `0.76434` blend CV / `0.76013` best March) on BOTH **`mean_monthly_ap20` (expected `~0.778–0.786+`)** AND **`temporal_mar_ap20` (expected `~0.772–0.778+`)**, plus clear gains in **`pr_auc`** and **`logloss`**, with `0.0` ties and zero train/test cohort-fingerprint drift!
+- **Result**
+  - Reviewed T14 committed as `0e1850a`. All 32 unit tests pass, including the half-integer boundary, post-cutoff mutations, outer validation label isolation, customer grouping, cache identity, and full-pipeline smoke checks. Removed 35 stale base matrix files.
+  - The exact zone and cliff changes add one net base column (`p_med_in_z15` was added and `d_med_gt0` was replaced by `d_med_ge1`). The numeric/CatBoost stacks therefore have 357/363 base columns and 373/379 total columns. The six native `catalog_cats` features are customer-local strings. Both stacks exclude `cohort_norm`, `catalog_deep` and `catalog_deep_num`.
+  - The pair table contains 201,222 customer-category rows and 35 inputs. Customer context consists of `ov_nord`, `ov_ncat`, `ov_rec`, `ov_pmed`, `cnt_share`, and `rec_diff`. Each of the six cached outer splits outputs 16 features from five customer-grouped inner models. Inner held-out labels are used for iteration selection. Pair features for the outer validation, test and March scoring sets use only labels from their corresponding outer training split.
+  - All runs used `--seeds 42,1024,2026 --use-cache --infold-pair`, five cohort-stratified folds and Jan+Feb to March validation. The two rerankers reused 54 identical fold-local Stage 1 fits. The numeric base stack adversarial AUC was 0.6802513138666667 (five folds, seed 42, LightGBM leaves=31 trees=200 learning_rate=0.05, 75,000 train versus 25,000 test rows).
+
+  | Run | Features | Mean monthly AP@20% | March temporal AP@20% | PR-AUC | Logloss | ROC-AUC | Top-20% ties OOF / test |
+  |---|---:|---:|---:|---:|---:|---:|---:|
+  | `lgb_pair_l31_ms3_v1` | 373 | 0.7797753935700524 | 0.773638300965403 | 0.7855586981056004 | 0.4339709215350455 | 0.8551991120755543 | 0.0 / 0.0 |
+  | `lgb_pair_l63_ms3_v1` | 373 | 0.780381892057334 | 0.7724892267611992 | 0.785591956927607 | 0.43416068605747654 | 0.854984609822209 | 0.0 / 0.0 |
+  | `stage2_top35_pair_ms3_v1` | 373 | 0.7807650342085156 | 0.7740264975276727 | 0.7848069657443383 | 0.4426559627660553 | 0.8534267691639593 | 0.0 / 0.0 |
+  | `stage2_top45_pair_ms3_v1` | 373 | 0.780128550734232 | 0.7727631600766767 | 0.7852957563571623 | 0.43814559993222046 | 0.8540480124866031 | 0.0 / 0.0 |
+  | `rank_lgb_pair_ms3_v1` | 373 | 0.7711881564185753 | 0.7624271561421035 | 0.7662809251365813 | 0.485352454391572 | 0.8330788241620369 | 0.0 / 0.0 |
+  | `xgb_pair_ms3_v1` | 373 | 0.7801719537811532 | 0.7719032936189286 | 0.7855226369227093 | 0.4341844489639039 | 0.8549731440668091 | 0.00046666666666661527 / 0.0 |
+  | `cat_pair_ms3_v1` | 379 | 0.7785605997803408 | 0.7726344636733742 | 0.7855497855422686 | 0.43397742623636965 | 0.8554451872325978 | 0.0 / 0.0 |
+
+  All seven OOF and test arrays were finite with the expected dimensions. Recomputed metrics matched the logged precision.
+
+  | Run | January OOF AP@20% | February OOF AP@20% | March OOF AP@20% | Pooled AP@20% | Pooled P@20% |
+  |---|---:|---:|---:|---:|---:|
+  | `lgb_pair_l31_ms3_v1` | 0.7923260540994969 | 0.7733089531938436 | 0.7736911734168168 | 0.7810240408830972 | 0.8336 |
+  | `lgb_pair_l63_ms3_v1` | 0.7906413463267931 | 0.7735400709443702 | 0.7769642589008388 | 0.7818880945278518 | 0.8342666666666667 |
+  | `stage2_top35_pair_ms3_v1` | 0.7920004106642766 | 0.7739151504780706 | 0.7763795414831997 | 0.7814595199452196 | 0.8332 |
+  | `stage2_top45_pair_ms3_v1` | 0.792015364317282 | 0.7736711609338478 | 0.7746991269515664 | 0.7807092722808309 | 0.8322666666666667 |
+  | `rank_lgb_pair_ms3_v1` | 0.7805444285192265 | 0.765273773709864 | 0.7677462670266352 | 0.7709952885117967 | 0.8262666666666667 |
+  | `xgb_pair_ms3_v1` | 0.7902872624750715 | 0.7738722323535858 | 0.7763563665148022 | 0.7817803735892555 | 0.8344 |
+  | `cat_pair_ms3_v1` | 0.7892480207356068 | 0.7716370645490097 | 0.7747967140564057 | 0.7791117046200998 | 0.8316666666666667 |
+
+  These family comparisons include the requested model parameter changes and the new feature stack.
+
+  | Run | T14 comparator | Δ mean monthly AP@20% | Δ March temporal AP@20% | Δ PR-AUC | Δ logloss |
+  |---|---|---:|---:|---:|---:|
+  | `lgb_pair_l31_ms3_v1` | `lgb_cc_l31_ms3_v1` | +0.018396672 | +0.015262911 | +0.007323261 | -0.004922518 |
+  | `lgb_pair_l63_ms3_v1` | `lgb_cc_l63_ms3_v1` | +0.016880723 | +0.013981038 | +0.007135422 | -0.004701431 |
+  | `stage2_top35_pair_ms3_v1` | `stage2_top35_cc_ms3_v1` | +0.018110146 | +0.016906592 | +0.007768445 | -0.008293441 |
+  | `stage2_top45_pair_ms3_v1` | `stage2_top45_cc_ms3_v1` | +0.018188810 | +0.012636828 | +0.007530142 | -0.006758503 |
+  | `rank_lgb_pair_ms3_v1` | `rank_lgb_cc_ms3_v1` | +0.013714497 | +0.013100680 | -0.002160306 | -0.008582153 |
+  | `xgb_pair_ms3_v1` | `xgb_cc_ms3_v1` | +0.017483121 | +0.015851697 | +0.007090734 | -0.004797787 |
+  | `cat_pair_ms3_v1` | `cat_cc_ms3_v1` | +0.018768004 | +0.018328508 | +0.008251899 | -0.005741483 |
+
+  - Best single CV model was `stage2_top35_pair_ms3_v1` at 0.7807650342085156 (+0.017263865 versus the best T14 single). Best March holdout model was `stage2_top35_pair_ms3_v1` at 0.7740264975276727 (+0.013900165 versus T14).
+  - The leading new features for `stage2_top35_pair_ms3_v1` by model importance were `pair_p_min` (34550.4), `pair_logit_min` (28587.8), `pair_rep_p_min` (7995.57), `pair_rec_p` (5673.38), `pair_p_mean` (3743.88).
+  - The `cal_logit` blend used leave-one-month-out Platt calibration and optimized mean monthly AP@20% over 378 weight vectors on the labeled training OOF scores. Its weights were `lgb_pair_l31_ms3_v1` 40%, `lgb_pair_l63_ms3_v1` 19%, `stage2_top35_pair_ms3_v1` 15%, `stage2_top45_pair_ms3_v1` 9%, `rank_lgb_pair_ms3_v1` 4%, `xgb_pair_ms3_v1` 3%, `cat_pair_ms3_v1` 10%.
+  - Blend OOF mean monthly AP@20% was 0.7818921601950831 (+0.017555501 versus T14 and +0.001127126 versus the best T15 single). Equal weights reached 0.7808231482796274. The reported blend CV uses the OOF predictions used to tune weights.
+  - Blend OOF PR-AUC was 0.7858728947518918 (+0.007246920 versus T14), logloss was 0.4340555922608191 (-0.004778564), ROC-AUC was 0.8551651761641381, pooled AP@20% was 0.7823227972098198, pooled P@20% was 0.8345333333333333, and OOF ties were 0.0. Per-month OOF AP@20% was 2022-01-01 0.7934308682760253, 2022-02-01 0.7756460118367569, 2022-03-01 0.7765996004724675.
+  - The blend reached the expected CV lower bound of 0.778, and the best individual temporal score reached the expected March lower bound of 0.772.
+  - `submissions/sub_pair_v1.csv` passed `src.submission.validate_submission` after CSV readback. All 25,000 IDs matched the sample in order. Scores ranged from 0.029136007505158955 to 0.9880341705833923, with 0.0 top-20% ties.
+
 ### [T14] Breakthrough `cat_cycles` Feature Block (Per-Category Order & Unique-Date Cycles) + Multi-Family Tree Suite — `DONE`
 - **Pre-step**: Inspect `git status` and commit the reviewed `T13` working tree first (`src/features/tempo_cycles.py`, `src/features/registry.py`, `tests/test_pipeline.py`, `experiments/log.csv`, `TASKS.md`, importance CSVs) before editing files for `T14`.
 - **Forensic EDA Round-2 Breakthrough**:

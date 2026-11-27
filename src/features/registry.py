@@ -14,7 +14,11 @@ from src.data import prepare_customer_orders
 from src.features.base import FeatureBlock, FeatureContext, build_order_baskets
 from src.features.cat_cycles import CategoryCyclesFeatureBlock
 from src.features.catalog import CatalogAffinityFeatureBlock
-from src.features.catalog_deep import CatalogDeepFeatureBlock, CatalogDeepNumericFeatureBlock
+from src.features.catalog_deep import (
+    CatalogCatsFeatureBlock,
+    CatalogDeepFeatureBlock,
+    CatalogDeepNumericFeatureBlock,
+)
 from src.features.cohort_norm import CohortNormFeatureBlock
 from src.features.pricing_category import PricingCategoryFeatureBlock
 from src.features.rfm import RFMFeatureBlock
@@ -33,6 +37,7 @@ FEATURE_REGISTRY: dict[str, FeatureBlock] = {
     "cohort_norm": CohortNormFeatureBlock(),
     "catalog_deep": CatalogDeepFeatureBlock(),
     "catalog_deep_num": CatalogDeepNumericFeatureBlock(),
+    "catalog_cats": CatalogCatsFeatureBlock(),
     "tempo_cycles": TempoCyclesFeatureBlock(),
     "cat_cycles": CategoryCyclesFeatureBlock(),
 }

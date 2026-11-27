@@ -107,3 +107,23 @@ class CatalogDeepFeatureBlock:
 class CatalogDeepNumericFeatureBlock(CatalogDeepFeatureBlock):
     name = "catalog_deep_num"
     include_categories = False
+
+
+class CatalogCatsFeatureBlock:
+    """Native string categories computed only from a customer's own items."""
+
+    name = "catalog_cats"
+
+    def build(self, ctx: FeatureContext) -> pd.DataFrame:
+        orders = ctx.orders
+        last_items = orders.loc[last_basket_item_mask(orders, ctx.baskets)]
+        customers = pd.Index(ctx.targets[ID_COL].unique(), name=ID_COL)
+        categories = {
+            f"top1_{key}": most_frequent_item_value(orders, key).astype("category")
+            for key in ("brand", "category", "category2", "gender_product")
+        }
+        categories.update({
+            f"last_{key}": most_frequent_item_value(last_items, key).astype("category")
+            for key in ("brand", "category2")
+        })
+        return pd.DataFrame(categories, index=customers)
