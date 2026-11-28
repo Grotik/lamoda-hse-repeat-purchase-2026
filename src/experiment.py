@@ -151,7 +151,7 @@ def run_experiment(
                 added_tr, added_va, added_test = fold_features[key]
                 X_tr = _with_fold_features(X_tr, added_tr)
                 X_va = _with_fold_features(X_va, added_va)
-                X_fold_test = _with_fold_features(X_te, added_test)
+                X_fold_test = _with_fold_features(X_fold_test, added_test)
                 feature_names = list(X_tr.columns)
             model = create_model(model_name, params=model_params, seed=s + fold_idx)
             model.fit(

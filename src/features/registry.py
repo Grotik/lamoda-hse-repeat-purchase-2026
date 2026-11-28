@@ -13,6 +13,7 @@ from src.config import CACHE_DIR, DATE_COL, ID_COL, LAG_DAYS, TARGET_COL
 from src.data import prepare_customer_orders
 from src.features.base import FeatureBlock, FeatureContext, build_order_baskets
 from src.features.cat_cycles import CategoryCyclesFeatureBlock
+from src.features.cat_seq import CategorySequenceFeatureBlock
 from src.features.catalog import CatalogAffinityFeatureBlock
 from src.features.catalog_deep import (
     CatalogCatsFeatureBlock,
@@ -40,6 +41,7 @@ FEATURE_REGISTRY: dict[str, FeatureBlock] = {
     "catalog_cats": CatalogCatsFeatureBlock(),
     "tempo_cycles": TempoCyclesFeatureBlock(),
     "cat_cycles": CategoryCyclesFeatureBlock(),
+    "cat_seq": CategorySequenceFeatureBlock(),
 }
 
 FORBIDDEN_FEATURE_COLS = {ID_COL, DATE_COL, TARGET_COL, "cutoff_date", "order_date"}
