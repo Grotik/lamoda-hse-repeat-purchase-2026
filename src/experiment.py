@@ -10,6 +10,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+from sklearn.model_selection import train_test_split
 
 from src.config import (
     DATE_COL,
@@ -22,8 +23,10 @@ from src.config import (
     TEMPORAL_VAL_DATE,
 )
 from src.features.infold import InFoldCatalogTransformer
+from src.features.infold_basket import InFoldBasketSequenceTransformer
 from src.features.infold_pair import InFoldCategoryPairTransformer
 from src.metrics import ap_at_k, evaluate_predictions
+from src.models.gbdt import LightGBMModel
 from src.models.registry import create_model
 from src.submission import save_submission
 from src.validation import make_stratified_cohort_folds, make_temporal_holdout_split
@@ -85,6 +88,43 @@ def _with_fold_features(base: pd.DataFrame, added: pd.DataFrame) -> pd.DataFrame
     return pd.concat([base, added.set_axis(base.index)], axis=1, verify_integrity=True)
 
 
+def _select_fold_features(
+    X_train: pd.DataFrame, y_train: np.ndarray, cat_cols: list[str], top_k: int, seed: int,
+) -> list[str]:
+    """Rank features using an early-stopping split of the outer training rows."""
+    if top_k < len(cat_cols):
+        raise ValueError("select_top_k must accommodate all categorical features.")
+    if top_k >= X_train.shape[1]:
+        return list(X_train.columns)
+
+    rows = np.arange(len(X_train))
+    try:
+        fit, stop = train_test_split(rows, test_size=1 / 8, stratify=y_train, random_state=seed)
+    except ValueError:
+        # Tiny folds can lack enough members of each class for a stratified split.
+        fit, stop = rows, np.empty(0, dtype=np.intp)
+    selector = LightGBMModel(
+        {
+            "num_leaves": 63, "learning_rate": 0.025, "min_child_samples": 50,
+            "colsample_bytree": 0.7, "reg_alpha": 1.0, "reg_lambda": 5.0,
+            "n_estimators": 1500, "early_stopping_rounds": 80, "n_jobs": 6,
+        },
+        seed=seed,
+    )
+    selector.fit(
+        X_train.iloc[fit], y_train[fit],
+        X_val=X_train.iloc[stop] if stop.size else None,
+        y_val=y_train[stop] if stop.size else None,
+        cat_cols=cat_cols,
+    )
+    gain = selector.get_feature_importance(list(X_train.columns))
+    assert gain is not None
+    ranked = gain.reindex(X_train.columns).sort_values(ascending=False, kind="stable").index
+    numeric = ranked.drop(cat_cols)
+    selected = set(cat_cols) | set(numeric[:top_k - len(cat_cols)])
+    return [column for column in X_train.columns if column in selected]
+
+
 def _ranking_fit_kwargs(
     model_name: str, dates: pd.Series, tr_idx: np.ndarray, va_idx: np.ndarray
 ) -> dict[str, pd.Series]:
@@ -113,8 +153,12 @@ def run_experiment(
     paths: PipelinePaths = PATHS,
     infold_catalog: InFoldCatalogTransformer | None = None,
     infold_pair: InFoldCategoryPairTransformer | None = None,
+    infold_basket: InFoldBasketSequenceTransformer | None = None,
+    select_top_k: int | None = None,
 ) -> ExperimentResult:
     """Run 5-fold stratified cohort CV + temporal holdout, save OOF/preds, and log."""
+    if select_top_k is not None and select_top_k < 1:
+        raise ValueError("select_top_k must be positive.")
     paths.ensure_output_dirs()
 
     # Align test feature columns strictly to train columns
@@ -132,10 +176,15 @@ def run_experiment(
     importances: list[pd.Series] = []
     transformers = {
         name: transformer
-        for name, transformer in (("infold_catalog", infold_catalog), ("infold_pair", infold_pair))
+        for name, transformer in (
+            ("infold_catalog", infold_catalog),
+            ("infold_pair", infold_pair),
+            ("infold_basket", infold_basket),
+        )
         if transformer is not None
     }
     fold_features: dict[tuple[str, int], tuple[pd.DataFrame, ...]] = {}
+    selected_columns: dict[int, list[str]] = {}
     feature_names = list(X_train.columns)
 
     for s in seed_list:
@@ -152,7 +201,14 @@ def run_experiment(
                 X_tr = _with_fold_features(X_tr, added_tr)
                 X_va = _with_fold_features(X_va, added_va)
                 X_fold_test = _with_fold_features(X_fold_test, added_test)
-                feature_names = list(X_tr.columns)
+            if select_top_k is not None:
+                if fold_idx not in selected_columns:
+                    selected_columns[fold_idx] = _select_fold_features(
+                        X_tr, y_train[tr_idx], cat_cols, select_top_k, seed_list[0],
+                    )
+                columns = selected_columns[fold_idx]
+                X_tr, X_va, X_fold_test = X_tr[columns], X_va[columns], X_fold_test[columns]
+            feature_names = list(X_tr.columns)
             model = create_model(model_name, params=model_params, seed=s + fold_idx)
             model.fit(
                 X_tr,
@@ -185,6 +241,9 @@ def run_experiment(
             )
             X_tr = _with_fold_features(X_tr, added_tr)
             X_va = _with_fold_features(X_va, added_va)
+        if select_top_k is not None:
+            columns = _select_fold_features(X_tr, y_train[tr_t_idx], cat_cols, select_top_k, seed_list[0])
+            X_tr, X_va = X_tr[columns], X_va[columns]
         for s in seed_list:
             t_model = create_model(model_name, params=model_params, seed=s)
             t_model.fit(
@@ -204,7 +263,10 @@ def run_experiment(
 
     mean_imp: pd.Series | None = None
     if importances:
-        mean_imp = pd.concat(importances, axis=1).mean(axis=1).sort_values(ascending=False)
+        importance = pd.concat(importances, axis=1)
+        if select_top_k is not None:
+            importance = importance.fillna(0.0)
+        mean_imp = importance.mean(axis=1).sort_values(ascending=False)
         mean_imp.to_csv(paths.experiments_dir / f"{run_id}_importance.csv", header=True)
 
     # 4. Log structured experiment row
@@ -234,7 +296,7 @@ def run_experiment(
         "pr_auc": round(cv_metrics["pr_auc"], 6),
         "logloss": round(cv_metrics["logloss"], 6) if "logloss" in cv_metrics else "",
         "top20_tie_ratio": round(cv_metrics["top20_tie_ratio"], 6),
-        "notes": notes,
+        "notes": ", ".join(filter(None, (notes, f"select_top_k={select_top_k}" if select_top_k is not None else ""))),
     }
     append_experiment_log(log_row, paths.experiments_dir / "log.csv")
 

@@ -15,7 +15,7 @@ def basket_sequence(orders: pd.DataFrame, baskets: pd.DataFrame, column: str) ->
     keys = [ID_COL, "order_id"]
     counts = orders.groupby([*keys, column], sort=False, observed=True).size().reset_index(name="items")
     primary = counts.sort_values(["items", column], ascending=[False, True]).drop_duplicates(keys)
-    sequence = baskets[[*keys, "days_before_scoring"]].merge(
+    sequence = baskets[[*keys, "order_date", "days_before_scoring"]].merge(
         primary[[*keys, column]].rename(columns={column: "primary"}), on=keys, how="left",
     )
     ids = sequence[ID_COL]
@@ -23,8 +23,16 @@ def basket_sequence(orders: pd.DataFrame, baskets: pd.DataFrame, column: str) ->
     previous = label.groupby(ids, sort=False).shift()
     equal = label.eq(previous).fillna(False)
     run = (~equal).groupby(ids, sort=False).cumsum()
+    by_customer = sequence.groupby(ID_COL, sort=False)
+    ordinal = by_customer.cumcount()
+    count = by_customer["order_id"].transform("size")
     return sequence.assign(
-        rev=sequence.groupby(ID_COL, sort=False).cumcount(ascending=False),
+        ord=ordinal,
+        rev=count - ordinal - 1,
+        pos_frac=ordinal / (count - 1).clip(lower=1),
+        first_half=ordinal.lt(count / 2),
+        gap=pd.to_datetime(sequence["order_date"]).groupby(ids, sort=False).diff().dt.days,
+        same_prev=equal,
         switch=label.notna() & previous.notna() & ~equal,
         run_id=run,
         run_len=label.groupby([ids, run], sort=False, observed=True).transform("count"),
@@ -67,6 +75,112 @@ def sequence_summary(sequence: pd.DataFrame, customers: pd.Index) -> pd.DataFram
         "c2_eq_c3": primary[2].notna() & primary[2].eq(primary[3]).fillna(False),
         "c0_eq_c2": primary[0].notna() & primary[0].eq(primary[2]).fillna(False),
     }, index=customers)
+
+
+def primary_category_cycles(sequence: pd.DataFrame) -> pd.DataFrame:
+    """Calculate cycles using only baskets whose primary category matches."""
+    primary = sequence.loc[sequence["primary"].notna()].rename(columns={"primary": "category"})
+    keys = [ID_COL, "category"]
+    gap = pd.to_datetime(primary["order_date"]).groupby(
+        [primary[ID_COL], primary["category"]], sort=False, observed=True,
+    ).diff().dt.days
+    stats = primary.assign(primary_gap=gap).groupby(keys, observed=True).agg(
+        pcnt=("ord", "size"),
+        c_prim_rec=("days_before_scoring", "min"),
+        c_prim_gmed=("primary_gap", "median"),
+    )
+    phase = stats["c_prim_gmed"] - stats["c_prim_rec"]
+    zone = _in_zone(phase)
+    return stats.assign(
+        c_prim_pmed=phase,
+        c_prim_in_z15=zone,
+        c_prim_in_core=phase.gt(20) & phase.le(70),
+        c_prim_in_deadlag=zone & (phase.le(0) | phase.ge(90)),
+    )
+
+
+def deep_sequence_features(
+    seq: pd.DataFrame, overall: pd.DataFrame, primary_cycles: pd.DataFrame,
+) -> pd.DataFrame:
+    """Sequence positions, gap geometry, and cycles for T17 customer features."""
+    customers = overall.index
+    ids = seq[ID_COL]
+    switches = {}
+    for pos, limit, prefix in (("rev", 7, "eb"), ("ord", 5, "fb")):
+        rows = seq.loc[seq[pos].lt(limit)].set_index([ID_COL, pos])
+        same = rows["same_prev"].unstack().reindex(index=customers, columns=range(limit), fill_value=False)
+        offsets = range(3, 7) if pos == "rev" else range(1, 5)
+        for offset in offsets:
+            name = offset if pos == "rev" else offset - 1
+            switches[f"ov_{prefix}{name}"] = same[offset].eq(True).fillna(False)
+    recent = (
+        seq.loc[seq["rev"].lt(5)].set_index([ID_COL, "rev"])["primary"]
+        .unstack().reindex(index=customers, columns=range(5))
+    )
+    switches.update({
+        f"ov_c{i}_eq_c{j}": recent[i].notna() & recent[i].eq(recent[j]).fillna(False)
+        for i, j in ((0, 3), (0, 4), (1, 3), (1, 4), (2, 4))
+    })
+    first = seq.loc[seq["ord"].eq(0)].set_index(ID_COL)["primary"].reindex(customers)
+    switches["ov_f0_eq_c0"] = first.notna() & first.eq(recent[0]).fillna(False)
+
+    by_customer = seq.groupby(ID_COL, sort=False)
+    known_runs = seq.loc[seq["primary"].notna()].drop_duplicates([ID_COL, "run_id"])
+    penultimate = known_runs.groupby(ID_COL).nth(-2).set_index(ID_COL)["run_len"]
+    first_half = seq["first_half"]
+    within_half = first_half.eq(by_customer["first_half"].shift())
+    same = seq["same_prev"].where(seq["ord"].gt(0) & within_half)
+    same_fh = same.where(first_half).groupby(ids, sort=False).mean()
+    same_sh = same.where(~first_half).groupby(ids, sort=False).mean()
+    diversity = {
+        f"ov_ncat_{window}": seq.loc[seq[pos].lt(size)].groupby(ID_COL)["primary"]
+        .nunique().reindex(customers, fill_value=0)
+        for window, pos, size in (("last4", "rev", 4), ("first2", "ord", 2), ("first3", "ord", 3), ("first4", "ord", 4))
+    }
+    run_features = {
+        "ov_head_run": known_runs.loc[known_runs["run_id"].eq(1)].set_index(ID_COL)["run_len"].reindex(customers, fill_value=0),
+        "ov_second_run": known_runs.loc[known_runs["run_id"].eq(2)].set_index(ID_COL)["run_len"].reindex(customers, fill_value=0),
+        "ov_prev_tail_run": penultimate.reindex(customers, fill_value=0),
+        "ov_same_fh": same_fh,
+        "ov_same_sh": same_sh,
+        "ov_same_half_diff": same_fh - same_sh,
+    }
+
+    # The most recent observed gap wins a tie in distance to the median.
+    distance = seq["gap"].sub(ids.map(overall["ov_gmed"])).abs()
+    mid_gap = (
+        seq.loc[distance.notna()].assign(distance=distance)
+        .sort_values(["distance", "rev"], ascending=True).drop_duplicates(ID_COL).set_index(ID_COL)
+    )
+    first_gap = seq.loc[seq["ord"].eq(1)].set_index(ID_COL)["gap"]
+    last_gap = seq.loc[seq["rev"].eq(0)].set_index(ID_COL)["gap"]
+    days = seq.assign(day=pd.to_datetime(seq["order_date"]).dt.normalize()).drop_duplicates([ID_COL, "day"])
+    unique_gaps = days.groupby(ID_COL, sort=False)["day"].diff().dt.days
+    ugmed = unique_gaps.groupby(days[ID_COL], sort=False).median().reindex(customers)
+    upmed = ugmed - overall["ov_rec"]
+    phase = overall["ov_pmed"]
+    timing = {
+        "ov_mid_gap_same": mid_gap["same_prev"], "ov_mid_gap_rev": mid_gap["rev"], "ov_mid_gap_ord": mid_gap["ord"],
+        "ov_g_first": first_gap, "ov_g_ratio_lf": last_gap / first_gap.where(first_gap.gt(0)),
+        "ov_ugmed": ugmed, "ov_upmed": upmed, "ov_ugmed_ge14": ugmed.ge(14),
+        "ov_u_active": ugmed.ge(14) & _in_zone(upmed),
+        "ov_pmed_le_m15": phase.le(-15), "ov_pmed_ge_105": phase.ge(105),
+        "ov_pmed_in_100_105": phase.ge(100) & phase.lt(105),
+        "ov_pmed_in_m15_m12": phase.gt(-15) & phase.le(-12),
+    }
+
+    repeated = primary_cycles.loc[primary_cycles["pcnt"].ge(2)]
+    aggregates = repeated.assign(
+        active=repeated["c_prim_gmed"].ge(14) & repeated["c_prim_in_z15"],
+    ).groupby(level=ID_COL).agg(
+        prim_n_rep=("pcnt", "size"), prim_cnt_act=("active", "sum"),
+        prim_cnt_core=("c_prim_in_core", "sum"), prim_cnt_deadlag=("c_prim_in_deadlag", "sum"),
+        prim_min_pmed=("c_prim_pmed", "min"), prim_max_pmed=("c_prim_pmed", "max"),
+    )
+    counts = ["prim_n_rep", "prim_cnt_act", "prim_cnt_core", "prim_cnt_deadlag"]
+    aggregates = aggregates.reindex(customers)
+    aggregates[counts] = aggregates[counts].fillna(0)
+    return pd.DataFrame({**switches, **diversity, **run_features, **timing, **dict(aggregates.items())}, index=customers)
 
 
 class CategorySequenceFeatureBlock:
@@ -152,4 +266,5 @@ class CategorySequenceFeatureBlock:
             "brand_last_sw": last_brand["switch"].reindex(customers, fill_value=False),
             "brand_streak": last_brand["run_len"].reindex(customers, fill_value=0),
         })
-        return pd.concat([cliff, sequences, brand_features], axis=1).astype(np.float32)
+        deep = deep_sequence_features(seq, overall, primary_category_cycles(seq))
+        return pd.concat([cliff, sequences, brand_features, deep], axis=1).astype(np.float32)

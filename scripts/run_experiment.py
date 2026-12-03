@@ -17,6 +17,7 @@ from src.config import DATE_COL, ID_COL, N_FOLDS, PATHS, RANDOM_SEED
 from src.data import load_raw_data
 from src.experiment import run_experiment
 from src.features.infold import InFoldCatalogTransformer
+from src.features.infold_basket import InFoldBasketSequenceTransformer
 from src.features.infold_pair import InFoldCategoryPairTransformer
 from src.features.registry import build_feature_matrix, list_feature_blocks
 from src.models.registry import list_models
@@ -69,12 +70,23 @@ def parse_args() -> argparse.Namespace:
         help="Add fold-local customer-category pair model features.",
     )
     parser.add_argument(
+        "--infold-basket", action="store_true",
+        help="Add fold-local basket sequence model features.",
+    )
+    parser.add_argument(
+        "--select-top-k", type=int,
+        help="Keep K features per fold by training-only LightGBM gain, including all native categories.",
+    )
+    parser.add_argument(
         "--submit",
         action="store_true",
         help="Generate and validate submission CSV in submissions/<name>.csv.",
     )
     parser.add_argument("--notes", default="", help="Hypothesis / notes for experiments/log.csv.")
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.select_top_k is not None and args.select_top_k < 1:
+        parser.error("--select-top-k must be positive.")
+    return args
 
 
 def main() -> None:
@@ -115,7 +127,8 @@ def main() -> None:
     )
     infold_catalog = None
     infold_pair = None
-    if args.infold_catalog or args.infold_pair:
+    infold_basket = None
+    if args.infold_catalog or args.infold_pair or args.infold_basket:
         keys = [ID_COL, DATE_COL]
         all_targets = pd.concat([ds.train[keys], ds.test[keys]], ignore_index=True)
         if args.infold_catalog:
@@ -124,6 +137,11 @@ def main() -> None:
             infold_pair = InFoldCategoryPairTransformer(
                 all_targets, ds.orders, ds.products,
                 cache_dir=PATHS.cache_dir / "infold_pair" if args.use_cache else None,
+            )
+        if args.infold_basket:
+            infold_basket = InFoldBasketSequenceTransformer(
+                all_targets, ds.orders, ds.products,
+                cache_dir=PATHS.cache_dir / "infold_basket" if args.use_cache else None,
             )
 
     print(f"[3/3] Running {args.folds}-fold CV + temporal check with model={args.model} (seeds={seed_list or [args.seed]}) ...")
@@ -146,6 +164,8 @@ def main() -> None:
         paths=PATHS,
         infold_catalog=infold_catalog,
         infold_pair=infold_pair,
+        infold_basket=infold_basket,
+        select_top_k=args.select_top_k,
     )
 
     print("\n=== RESULTS ===")

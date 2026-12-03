@@ -8,6 +8,7 @@ from src.models.base import BaseModel
 from src.models.gbdt import (
     CatBoostModel,
     CatBoostRankModel,
+    CatBoostTwoStageTopReranker,
     HistGBDTModel,
     LightGBMModel,
     LightGBMRankModel,
@@ -25,6 +26,7 @@ MODEL_REGISTRY: dict[str, type[BaseModel]] = {
     "lgb_top45": TwoStageTopReranker,
     "mlp": TabularMLPModel,
     "catboost": CatBoostModel,
+    "cat_top40": CatBoostTwoStageTopReranker,
     "cat_rank": CatBoostRankModel,
     "xgboost": XGBoostModel,
     "xgb_rank": XGBRankModel,

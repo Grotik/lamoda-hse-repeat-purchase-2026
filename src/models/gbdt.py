@@ -39,7 +39,7 @@ def _apply_categorical_dtypes(
             mask = s.notna()
             s_str = pd.Series(pd.NA, index=out.index, dtype="object")
             s_str.loc[mask] = s.loc[mask].astype(str)
-            out[c] = pd.Categorical(s_str, dtype=dtype)
+            out[c] = pd.Categorical(s_str.where(s_str.isin(dtype.categories)), dtype=dtype)
     return out
 
 
@@ -180,17 +180,18 @@ class TwoStageTopReranker(BaseModel):
     """Cross-fit a broad classifier and fit a second model on its top candidates."""
 
     name = "lgb_top45"
+    _default_candidate_quantile = 0.55
 
     def __init__(self, params: dict[str, Any] | None = None, seed: int = 42) -> None:
         super().__init__(params, seed)
-        self._candidate_quantile = float(self.params.get("candidate_quantile", 0.55))
+        self._candidate_quantile = float(self.params.get("candidate_quantile", self._default_candidate_quantile))
         self._stage2_weight = float(self.params.get("stage2_weight", 0.5))
         if not 0.0 <= self._candidate_quantile <= 1.0:
             raise ValueError("candidate_quantile must be between 0 and 1.")
         if not 0.0 <= self._stage2_weight <= 1.0:
             raise ValueError("stage2_weight must be between 0 and 1.")
         self._stage1: list[LightGBMModel] = []
-        self._stage2: LightGBMModel | None = None
+        self._stage2: BaseModel | None = None
 
     def _predict_stage1(self, X: pd.DataFrame) -> np.ndarray:
         return np.mean([model.predict_proba(X) for model in self._stage1], axis=0)
@@ -231,7 +232,14 @@ class TwoStageTopReranker(BaseModel):
                 candidate_validation = {
                     "X_val": X_val.iloc[valid_candidates], "y_val": np.asarray(y_val)[valid_candidates]
                 }
-        stage2_params = {
+        self._stage2 = self._make_stage2()
+        self._stage2.fit(
+            X_train.iloc[train_candidates], candidate_labels, cat_cols=cat_cols, **candidate_validation
+        )
+        return self
+
+    def _make_stage2(self) -> BaseModel:
+        params = {
             "learning_rate": 0.02,
             "num_leaves": 31,
             "min_child_samples": 80,
@@ -242,11 +250,7 @@ class TwoStageTopReranker(BaseModel):
             "n_estimators": 2000,
             **self.params.get("stage2_params", {}),
         }
-        self._stage2 = LightGBMModel(stage2_params, seed=self.seed)
-        self._stage2.fit(
-            X_train.iloc[train_candidates], candidate_labels, cat_cols=cat_cols, **candidate_validation
-        )
-        return self
+        return LightGBMModel(params, seed=self.seed)
 
     def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
         assert self._stage1, "Model must be fitted before predict_proba."
@@ -454,6 +458,21 @@ class CatBoostModel(BaseModel):
             index=feature_names,
             name="importance",
         ).sort_values(ascending=False)
+
+
+class CatBoostTwoStageTopReranker(TwoStageTopReranker):
+    """Cross-fitted LightGBM candidate selection with native CatBoost reranking."""
+
+    name = "cat_top40"
+    _default_candidate_quantile = 0.60
+
+    def _make_stage2(self) -> BaseModel:
+        params = {
+            "depth": 6, "iterations": 2500, "learning_rate": 0.03, "l2_leaf_reg": 8.0,
+            "early_stopping_rounds": 100, "thread_count": 6, "allow_writing_files": False,
+            **self.params.get("stage2_params", {}),
+        }
+        return CatBoostModel(params, seed=self.seed)
 
 
 class CatBoostRankModel(CatBoostModel):

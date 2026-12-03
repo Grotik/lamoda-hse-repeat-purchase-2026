@@ -2,23 +2,22 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 
 import numpy as np
 import pandas as pd
-from sklearn.model_selection import StratifiedKFold, StratifiedShuffleSplit
 
 from src.config import ID_COL, LAG_DAYS
 from src.data import prepare_customer_orders
+from src.features._infold_trees import _CustomerGroupedTreeFeatures
 from src.features.base import build_order_baskets
-from src.features.cat_seq import basket_sequence, overall_cycles, sequence_summary
+from src.features.cat_seq import (
+    basket_sequence, deep_sequence_features, overall_cycles, primary_category_cycles, sequence_summary,
+)
 
 
 _PAIR_KEYS = [ID_COL, "category"]
-_CACHE_VERSION = "v2"
+_CACHE_VERSION = "v3"
 _PIVOT_CATEGORIES = {
     "CLOTHES": "cl",
     "FOOTWEAR": "fw",
@@ -26,20 +25,10 @@ _PIVOT_CATEGORIES = {
     "PERFUME & BEAUTY": "pb",
     "HOME": "hm",
 }
-_MODEL_PARAMS = {
-    "objective": "binary",
-    "learning_rate": 0.03,
-    "num_leaves": 63,
-    "min_child_samples": 50,
-    "subsample": 0.8,
-    "subsample_freq": 1,
-    "colsample_bytree": 0.8,
-    "reg_alpha": 1.0,
-    "reg_lambda": 5.0,
-    "n_estimators": 1500,
-    "n_jobs": 6,
-    "verbose": -1,
-}
+_LEAN_SEQUENCE_INPUTS = [
+    "ov_eb3", "ov_eb4", "ov_fb0", "ov_c0_eq_c3", "ov_ncat_last3", "ov_ncat_last4",
+    "ov_head_run", "ov_second_run", "ov_same_fh", "ov_same_half_diff", "ov_u_active",
+]
 
 
 def _pair_features(orders: pd.DataFrame, category_vocabulary: pd.Index, lag_days: int) -> pd.DataFrame:
@@ -143,23 +132,38 @@ def _pair_features(orders: pd.DataFrame, category_vocabulary: pd.Index, lag_days
         "c1_eq_c2": "ov_c1_eq_c2", "c2_eq_c3": "ov_c2_eq_c3",
     }).drop(columns=["cat_switch_cnt", "c0_eq_c2"])
     context["ov_streak_ge3"] = context["ov_streak"].ge(3)
+    cycles = primary_category_cycles(sequence)
+    deep = deep_sequence_features(sequence, overall, cycles)
+    deep["ov_ncat_last3"] = (
+        sequence.loc[sequence["rev"].lt(3)].groupby(ID_COL)["primary"]
+        .nunique().reindex(overall.index, fill_value=0)
+    )
     overall = overall.join(context)
     primary = sequence.loc[sequence["primary"].notna()].rename(columns={"primary": "category"})
     rev = primary["rev"]
     primary_stats = primary.assign(
         last3=rev.lt(3), last4=rev.lt(4), last5=rev.lt(5), last=rev.eq(0),
         end_streak=primary["run_len"].where(rev.eq(0), 0),
+        first=primary["ord"].eq(0),
+        head_streak=primary["run_len"].where(primary["ord"].eq(0), 0),
+        second_half=~primary["first_half"],
     ).groupby(_PAIR_KEYS, observed=True).agg(
         c_prim_cnt=("rev", "size"), c_n_since_last=("rev", "min"),
         c_prim_last3=("last3", "sum"), c_prim_last4=("last4", "sum"),
         c_prim_last5=("last5", "sum"), c_max_run=("run_len", "max"),
         is_last_primary=("last", "max"), c_end_streak=("end_streak", "max"),
+        c_first_ord_idx=("ord", "min"), c_mean_pos_frac=("pos_frac", "mean"),
+        c_is_first_primary=("first", "max"), c_head_streak=("head_streak", "max"),
+        c_in_fh_cnt=("first_half", "sum"), c_in_sh_cnt=("second_half", "sum"),
     ).astype(np.float32)
     primary_stats = primary_stats.reindex(stats.index)
-    primary_counts = primary_stats.columns.drop("c_n_since_last")
+    primary_counts = primary_stats.columns.drop(["c_n_since_last", "c_first_ord_idx", "c_mean_pos_frac"])
     primary_stats[primary_counts] = primary_stats[primary_counts].fillna(0)
-    stats = stats.join(primary_stats)
-    stats = stats.join(overall, on=ID_COL)
+    primary_stats["c_fh_share"] = primary_stats["c_in_fh_cnt"] / primary_stats["c_prim_cnt"].where(
+        primary_stats["c_prim_cnt"].gt(0)
+    )
+    stats = stats.join([primary_stats, cycles.drop(columns="pcnt")])
+    stats = stats.join(overall.join(deep[_LEAN_SEQUENCE_INPUTS]), on=ID_COL)
     totals = stats.groupby(level=ID_COL)[["ni_sum", "sp_sum"]].transform("sum")
     return stats.assign(
         cnt_share=stats["cnt"] / stats["ov_nord"],
@@ -232,8 +236,8 @@ def _loco_messages(pairs: pd.DataFrame, scores: np.ndarray) -> pd.DataFrame:
     }, index=pairs.index).astype(np.float32)
 
 
-class InFoldCategoryPairTransformer:
-    """Build customer-level features from four fold-local tree streams."""
+class InFoldCategoryPairTransformer(_CustomerGroupedTreeFeatures):
+    """Build customer-level features from six fold-local tree streams."""
 
     def __init__(
         self, targets_df: pd.DataFrame, orders_df: pd.DataFrame, products_df: pd.DataFrame,
@@ -242,176 +246,61 @@ class InFoldCategoryPairTransformer:
         include_pass2: bool = True, include_extra_families: bool = True,
         n_estimators_override: int | None = None,
     ) -> None:
-        self.n_inner_splits = n_inner_splits
-        self.seed = seed
-        self.cache_dir = cache_dir
         self.include_pass2 = include_pass2
         self.include_extra_families = include_extra_families
-        self.n_estimators_override = n_estimators_override
         orders, _ = prepare_customer_orders(targets_df, orders_df, products_df, lag_days=lag_days)
         vocabulary = pd.Index(products_df["category"].dropna().unique()).sort_values()
         self.pair_table = _pair_features(orders, vocabulary, lag_days)
-        self._pair_ids = self.pair_table.index.get_level_values(ID_COL)
-        if cache_dir is not None:
-            data_hash = pd.util.hash_pandas_object(self.pair_table, index=True).to_numpy().tobytes()
-            self._data_version = hashlib.sha256(data_hash).hexdigest()
+        super().__init__(
+            self.pair_table, n_inner_splits=n_inner_splits, seed=seed, cache_dir=cache_dir,
+            cache_version=_CACHE_VERSION, n_estimators_override=n_estimators_override,
+            cache_options=(include_pass2, include_extra_families),
+        )
 
-    def build_fold(
-        self, train_ids: pd.Index | pd.Series, y_train: np.ndarray, *score_ids: pd.Index | pd.Series,
-    ) -> tuple[pd.DataFrame, ...]:
-        train = pd.Index(train_ids, name=ID_COL)
-        score = tuple(pd.Index(ids, name=ID_COL) for ids in score_ids)
-        y = np.asarray(y_train)
-        if train.has_duplicates or y.shape != (len(train),) or not np.isin(y, [0, 1]).all():
-            raise ValueError("Pair features require unique training customers and aligned binary labels.")
-        if any(not train.intersection(ids).empty for ids in score):
-            raise ValueError("Pair scoring customers must be disjoint from training customers.")
-        y = y.astype(np.int8)
-        cache_path = None
-        if self.cache_dir is not None:
-            config = (
-                _CACHE_VERSION, self._data_version, self.seed, self.n_inner_splits,
-                self.include_pass2, self.include_extra_families, self.n_estimators_override,
-                _MODEL_PARAMS,
-            )
-            key = json.dumps((config, train.tolist(), y.tolist(), [ids.tolist() for ids in score]))
-            cache_path = self.cache_dir / f"{hashlib.sha256(key.encode()).hexdigest()}.parquet"
-            if cache_path.exists():
-                cached = pd.read_parquet(cache_path)
-                endpoints = np.cumsum([0, len(train), *(len(ids) for ids in score)])
-                return tuple(cached.iloc[a:b].copy() for a, b in zip(endpoints[:-1], endpoints[1:]))
-
-        train_pairs = self.pair_table.loc[self._pair_ids.isin(train)]
-        score_customers = score[0].append(score[1:]) if score else pd.Index([])
-        score_pairs = self.pair_table.loc[self._pair_ids.isin(score_customers)]
-        train_p1, score_p1 = self._crossfit("lgb", train_pairs, train, y, score_pairs, self.seed)
-        train_blocks = [_aggregate_scores(train_pairs, train_p1, extended=True)]
-        score_blocks = [_aggregate_scores(score_pairs, score_p1, extended=True)]
-        if self.include_pass2:
-            train_p2, score_p2 = self._message_pass(train_pairs, train, y, score_pairs, score_p1)
-            train_blocks.append(_aggregate_scores(train_pairs, train_p2).add_prefix("mp_"))
-            score_blocks.append(_aggregate_scores(score_pairs, score_p2).add_prefix("mp_"))
+    def _build_features(
+        self, train_pairs: pd.DataFrame, train: pd.Index, y: np.ndarray, score_pairs: pd.DataFrame,
+    ) -> tuple[pd.DataFrame, pd.DataFrame]:
+        train_blocks, score_blocks, first_pass_scores = [], [], []
+        first_pass = [("lgb", "")]
         if self.include_extra_families:
-            for family, prefix in (("xgb", "px_"), ("cat", "pc_")):
-                train_p, score_p = self._crossfit(family, train_pairs, train, y, score_pairs, self.seed)
-                train_blocks.append(_aggregate_scores(train_pairs, train_p).add_prefix(prefix))
-                score_blocks.append(_aggregate_scores(score_pairs, score_p).add_prefix(prefix))
-        scored = pd.concat(score_blocks, axis=1)
-        result = (pd.concat(train_blocks, axis=1).reindex(train), *(scored.reindex(ids) for ids in score))
-        if cache_path is not None:
-            self.cache_dir.mkdir(parents=True, exist_ok=True)
-            with NamedTemporaryFile(dir=self.cache_dir, suffix=".parquet.tmp", delete=False) as file:
-                pending = Path(file.name)
-            try:
-                pd.concat(result).to_parquet(pending)
-                pending.replace(cache_path)
-            finally:
-                pending.unlink(missing_ok=True)
-        return result
+            first_pass.extend([("xgb", "px_"), ("cat", "pc_")])
+        for family, prefix in first_pass:
+            train_p, score_p = self._crossfit(family, train_pairs, train, y, score_pairs, self.seed)
+            train_blocks.append(_aggregate_scores(train_pairs, train_p, extended=family == "lgb").add_prefix(prefix))
+            score_blocks.append(_aggregate_scores(score_pairs, score_p, extended=family == "lgb").add_prefix(prefix))
+            first_pass_scores.append(score_p)
 
-    def _folds(self, train: pd.Index, y: np.ndarray, seed: int):
-        return StratifiedKFold(n_splits=self.n_inner_splits, shuffle=True, random_state=seed).split(train, y)
-
-    def _crossfit(
-        self, family: str, train_pairs: pd.DataFrame, train: pd.Index, y: np.ndarray,
-        score_pairs: pd.DataFrame, seed: int,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        ids = train_pairs.index.get_level_values(ID_COL)
-        inner_oof = np.empty(len(train_pairs), dtype=np.float64)
-        score_sum = np.zeros(len(score_pairs), dtype=np.float64)
-        for k, (tr, va) in enumerate(self._folds(train, y, seed)):
-            held = ids.isin(train[va])
-            valid = train_pairs.loc[held]
-            prediction = self._predict_partition(
-                family, train_pairs.loc[~held], train[tr], y[tr],
-                pd.concat([valid, score_pairs]), seed + k,
-            )
-            inner_oof[held] = prediction[:len(valid)]
-            score_sum += prediction[len(valid):]
-        return inner_oof, score_sum / self.n_inner_splits
+        if self.include_pass2:
+            second_pass = [("lgb", "mp_")]
+            if self.include_extra_families:
+                second_pass.extend([("cat", "mpc_"), ("xgb", "mpx_")])
+            score_p1 = np.mean(first_pass_scores, axis=0)
+            for (family, prefix), (train_p, score_p) in zip(
+                second_pass, self._message_pass(train_pairs, train, y, score_pairs, score_p1, second_pass),
+            ):
+                train_blocks.append(_aggregate_scores(train_pairs, train_p, extended=family == "lgb").add_prefix(prefix))
+                score_blocks.append(_aggregate_scores(score_pairs, score_p, extended=family == "lgb").add_prefix(prefix))
+        return pd.concat(train_blocks, axis=1), pd.concat(score_blocks, axis=1)
 
     def _message_pass(
-        self, train_pairs: pd.DataFrame, train: pd.Index, y: np.ndarray,
-        score_pairs: pd.DataFrame, score_p1: np.ndarray,
-    ) -> tuple[np.ndarray, np.ndarray]:
+        self, train_pairs: pd.DataFrame, train: pd.Index, y: np.ndarray, score_pairs: pd.DataFrame,
+        score_p1: np.ndarray, streams: list[tuple[str, str]],
+    ) -> list[tuple[np.ndarray, np.ndarray]]:
         seed = self.seed + 1000
         ids = train_pairs.index.get_level_values(ID_COL)
         score = score_pairs.join(_loco_messages(score_pairs, score_p1))
-        oof = np.empty(len(train_pairs), dtype=np.float64)
-        score_sum = np.zeros(len(score), dtype=np.float64)
+        oof = np.empty((len(streams), len(train_pairs)), dtype=np.float64)
+        score_sum = np.zeros((len(streams), len(score)), dtype=np.float64)
         for k, (tr, va) in enumerate(self._folds(train, y, seed)):
             held = ids.isin(train[va])
             fit, valid = train_pairs.loc[~held], train_pairs.loc[held]
-            # Rebuild the first-pass messages within this split, including its training rows.
-            # A global first-pass OOF vector would carry held-out customer labels into those rows.
-            fit_p1, valid_p1 = self._crossfit("lgb", fit, train[tr], y[tr], valid, self.seed)
+            # One nested first pass makes messages for every family without learning held-out customers.
+            fit_p1, valid_p1 = self._crossfit("lgb", fit, train[tr], y[tr], valid, self.seed, n_splits=4)
             fit = fit.join(_loco_messages(fit, fit_p1))
             valid = valid.join(_loco_messages(valid, valid_p1))
-            prediction = self._predict_partition(
-                "lgb", fit, train[tr], y[tr], pd.concat([valid, score]), seed + k,
-            )
-            oof[held] = prediction[:len(valid)]
-            score_sum += prediction[len(valid):]
-        return oof, score_sum / self.n_inner_splits
-
-    def _predict_partition(
-        self, family: str, pairs: pd.DataFrame, ids: pd.Index, labels: np.ndarray,
-        predict: pd.DataFrame, seed: int,
-    ) -> np.ndarray:
-        positions = ids.get_indexer(pairs.index.get_level_values(ID_COL))
-        fitting = np.ones(len(ids), dtype=bool)
-        # Iteration selection uses a customer subset of the allowed training split.
-        if len(ids) >= 5 and np.bincount(labels, minlength=2).min() >= 2:
-            split = StratifiedShuffleSplit(
-                n_splits=1, test_size=max(2, int(np.ceil(len(ids) / 8))), random_state=seed,
-            )
-            _, stop = next(split.split(ids, labels))
-            fitting[stop] = False
-        fit_rows = fitting[positions]
-        return self._predict_inner(
-            family, pairs.loc[fit_rows], labels[positions[fit_rows]],
-            pairs.loc[~fit_rows], labels[positions[~fit_rows]], predict, seed, float(labels.mean()),
-        )
-
-    def _predict_inner(
-        self, family: str, X_train: pd.DataFrame, y_train: np.ndarray,
-        X_stop: pd.DataFrame, y_stop: np.ndarray, X_score: pd.DataFrame, seed: int, prior: float,
-    ) -> np.ndarray:
-        if not len(X_score):
-            return np.empty(0)
-        if np.unique(y_train).size < 2:
-            p = float(y_train.mean()) if len(y_train) else prior
-            return np.full(len(X_score), p)
-        stop = len(X_stop) > 0
-        if family == "lgb":
-            import lightgbm as lgb
-
-            params = {**_MODEL_PARAMS}
-            if self.n_estimators_override is not None:
-                params["n_estimators"] = self.n_estimators_override
-            model = lgb.LGBMClassifier(**params, random_state=seed)
-            fit_options = (
-                {"eval_set": [(X_stop, y_stop)], "callbacks": [lgb.early_stopping(80, verbose=False)]}
-                if stop else {}
-            )
-        elif family == "xgb":
-            from xgboost import XGBClassifier
-
-            model = XGBClassifier(
-                tree_method="hist", max_depth=6, min_child_weight=30, learning_rate=0.03,
-                subsample=0.8, colsample_bytree=0.8, reg_alpha=1.0, reg_lambda=5.0,
-                n_estimators=self.n_estimators_override or 2000, early_stopping_rounds=80 if stop else None,
-                random_state=seed, n_jobs=6,
-            )
-            fit_options = {"eval_set": [(X_stop, y_stop)], "verbose": False} if stop else {}
-        else:
-            from catboost import CatBoostClassifier
-
-            model = CatBoostClassifier(
-                depth=6, iterations=self.n_estimators_override or 2000, learning_rate=0.05,
-                l2_leaf_reg=5.0, early_stopping_rounds=80, thread_count=6,
-                allow_writing_files=False, verbose=False, random_seed=seed,
-            )
-            fit_options = {"eval_set": (X_stop, y_stop), "use_best_model": True} if stop else {}
-        model.fit(X_train, y_train, **fit_options)
-        return model.predict_proba(X_score)[:, 1].astype(np.float64)
+            scored = pd.concat([valid, score])
+            for stream, (family, _) in enumerate(streams):
+                prediction = self._predict_partition(family, fit, train[tr], y[tr], scored, seed + k)
+                oof[stream, held] = prediction[:len(valid)]
+                score_sum[stream] += prediction[len(valid):]
+        return list(zip(oof, score_sum / self.n_inner_splits))
