@@ -183,6 +183,66 @@ def deep_sequence_features(
     return pd.DataFrame({**switches, **diversity, **run_features, **timing, **dict(aggregates.items())}, index=customers)
 
 
+def sequence_invariants(
+    seq: pd.DataFrame, overall: pd.DataFrame, first2: pd.Series, last3: pd.Series,
+    category_counts: pd.Series,
+) -> pd.DataFrame:
+    """Measure primary-category diversity, counts, and run and cycle positions."""
+    customers = overall.index
+    diversity = {
+        f"ov_ncat_{name}": seq.loc[mask].groupby(ID_COL)["primary"].nunique().reindex(customers, fill_value=0)
+        for name, mask in (
+            ("last2", seq["rev"].lt(2)),
+            ("before_last3", seq["rev"].ge(3)),
+            ("before_last2", seq["rev"].ge(2)),
+            ("mid", seq["ord"].ge(1) & seq["rev"].ge(1)),
+        )
+    }
+
+    ordered_counts = category_counts.sort_index(level=1).sort_values(ascending=False, kind="stable")
+    by_customer = ordered_counts.groupby(level=ID_COL, sort=False)
+    dominant = ordered_counts.reset_index().drop_duplicates(ID_COL).set_index(ID_COL)["primary"]
+    first = seq.loc[seq["ord"].eq(0)].set_index(ID_COL)["primary"].reindex(customers)
+    last = seq.loc[seq["rev"].eq(0)].set_index(ID_COL)["primary"].reindex(customers)
+
+    def endpoint_count(labels: pd.Series) -> np.ndarray:
+        keys = pd.MultiIndex.from_arrays([customers, labels], names=category_counts.index.names)
+        return category_counts.reindex(keys, fill_value=0).to_numpy()
+
+    partition = {
+        "ov_n_cats_ge2": category_counts.ge(2).groupby(level=ID_COL).sum().reindex(customers, fill_value=0),
+        "ov_n_cats_ge3": category_counts.ge(3).groupby(level=ID_COL).sum().reindex(customers, fill_value=0),
+        "ov_dom_cat_cnt": by_customer.first().reindex(customers, fill_value=0),
+        "ov_second_cat_cnt": ordered_counts.loc[by_customer.cumcount().eq(1)].droplevel("primary")
+        .reindex(customers, fill_value=0),
+        "ov_min_cat_cnt": by_customer.min().reindex(customers, fill_value=0),
+        "ov_last_cat_cnt": endpoint_count(last),
+        "ov_first_cat_cnt": endpoint_count(first),
+        "ov_first_is_dom": first.notna() & first.eq(dominant.reindex(customers)).fillna(False),
+    }
+
+    # Run ends are in chronological order. The smallest rev wins a length tie.
+    longest = (
+        seq.loc[seq["primary"].notna()].drop_duplicates([ID_COL, "run_id"], keep="last")
+        .sort_values(["run_len", "rev"], ascending=[False, True])
+        .drop_duplicates(ID_COL).set_index(ID_COL)
+    )
+    phase = overall["ov_pmed"]
+    median = overall["ov_gmed"]
+    active = median.ge(14) & _in_zone(phase)
+    return pd.DataFrame({
+        **diversity,
+        **partition,
+        "ov_max_run_at_head": longest["ord"].eq(longest["run_len"] - 1).reindex(customers, fill_value=False),
+        "ov_max_run_dist_tail": longest["rev"].reindex(customers, fill_value=0),
+        "ov_p_div_g": phase / median.clip(lower=1.0),
+        "ov_abs_p45": (phase - 45.0).abs(),
+        "ov_n5_2_2_act": overall["ov_nord"].eq(5) & first2.eq(2) & last3.eq(2) & active,
+        "ov_last3_eq3_act": last3.eq(3) & active,
+        "ov_b3_is1_last3_2_act": diversity["ov_ncat_before_last3"].eq(1) & last3.eq(2) & active,
+    }, index=customers)
+
+
 class CategorySequenceFeatureBlock:
     name = "cat_seq"
 
@@ -215,9 +275,9 @@ class CategorySequenceFeatureBlock:
         active_rows = seq.loc[seq["primary"].notna()]
         by_category = active_rows.groupby([ID_COL, "primary"], observed=True).agg(
             count=("rev", "size"), recency=("days_before_scoring", "min"),
-        ).reset_index()
+        )
         dominant = (
-            by_category.sort_values(["count", "primary"], ascending=[False, True])
+            by_category.reset_index().sort_values(["count", "primary"], ascending=[False, True])
             .drop_duplicates(ID_COL).set_index(ID_COL).reindex(customers)
         )
         last_is_dom = last["primary"].notna() & last["primary"].eq(dominant["primary"]).fillna(False)
@@ -267,4 +327,5 @@ class CategorySequenceFeatureBlock:
             "brand_streak": last_brand["run_len"].reindex(customers, fill_value=0),
         })
         deep = deep_sequence_features(seq, overall, primary_category_cycles(seq))
-        return pd.concat([cliff, sequences, brand_features, deep], axis=1).astype(np.float32)
+        invariants = sequence_invariants(seq, overall, deep["ov_ncat_first2"], ncat["ncat_last3"], by_category["count"])
+        return pd.concat([cliff, sequences, brand_features, deep, invariants], axis=1, verify_integrity=True).astype(np.float32)

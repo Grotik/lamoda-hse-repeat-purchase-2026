@@ -12,12 +12,13 @@ from src.data import prepare_customer_orders
 from src.features._infold_trees import _CustomerGroupedTreeFeatures
 from src.features.base import build_order_baskets
 from src.features.cat_seq import (
-    basket_sequence, deep_sequence_features, overall_cycles, primary_category_cycles, sequence_summary,
+    basket_sequence, deep_sequence_features, overall_cycles, primary_category_cycles,
+    sequence_invariants, sequence_summary,
 )
 
 
 _PAIR_KEYS = [ID_COL, "category"]
-_CACHE_VERSION = "v3"
+_CACHE_VERSION = "v4"
 _PIVOT_CATEGORIES = {
     "CLOTHES": "cl",
     "FOOTWEAR": "fw",
@@ -28,6 +29,8 @@ _PIVOT_CATEGORIES = {
 _LEAN_SEQUENCE_INPUTS = [
     "ov_eb3", "ov_eb4", "ov_fb0", "ov_c0_eq_c3", "ov_ncat_last3", "ov_ncat_last4",
     "ov_head_run", "ov_second_run", "ov_same_fh", "ov_same_half_diff", "ov_u_active",
+    "ov_ncat_first2", "ov_ncat_before_last3", "ov_n_cats_ge2", "ov_last_cat_cnt",
+    "ov_max_run_at_head", "ov_p_div_g", "ov_n5_2_2_act",
 ]
 
 
@@ -156,6 +159,11 @@ def _pair_features(orders: pd.DataFrame, category_vocabulary: pd.Index, lag_days
         c_is_first_primary=("first", "max"), c_head_streak=("head_streak", "max"),
         c_in_fh_cnt=("first_half", "sum"), c_in_sh_cnt=("second_half", "sum"),
     ).astype(np.float32)
+    invariants = sequence_invariants(
+        sequence, overall, deep["ov_ncat_first2"], deep["ov_ncat_last3"],
+        primary_stats["c_prim_cnt"].rename_axis(index={"category": "primary"}),
+    )
+    lean = deep.join(invariants)[_LEAN_SEQUENCE_INPUTS]
     primary_stats = primary_stats.reindex(stats.index)
     primary_counts = primary_stats.columns.drop(["c_n_since_last", "c_first_ord_idx", "c_mean_pos_frac"])
     primary_stats[primary_counts] = primary_stats[primary_counts].fillna(0)
@@ -163,7 +171,7 @@ def _pair_features(orders: pd.DataFrame, category_vocabulary: pd.Index, lag_days
         primary_stats["c_prim_cnt"].gt(0)
     )
     stats = stats.join([primary_stats, cycles.drop(columns="pcnt")])
-    stats = stats.join(overall.join(deep[_LEAN_SEQUENCE_INPUTS]), on=ID_COL)
+    stats = stats.join(overall.join(lean), on=ID_COL)
     totals = stats.groupby(level=ID_COL)[["ni_sum", "sp_sum"]].transform("sum")
     return stats.assign(
         cnt_share=stats["cnt"] / stats["ov_nord"],

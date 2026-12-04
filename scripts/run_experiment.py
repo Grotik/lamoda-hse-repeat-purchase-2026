@@ -73,9 +73,14 @@ def parse_args() -> argparse.Namespace:
         "--infold-basket", action="store_true",
         help="Add fold-local basket sequence model features.",
     )
-    parser.add_argument(
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument(
         "--select-top-k", type=int,
         help="Keep K features per fold by training-only LightGBM gain, including all native categories.",
+    )
+    selection.add_argument(
+        "--drop-zero-gain", action="store_true",
+        help="Keep positive-gain features and all native categories using training rows in each fold.",
     )
     parser.add_argument(
         "--submit",
@@ -166,6 +171,7 @@ def main() -> None:
         infold_pair=infold_pair,
         infold_basket=infold_basket,
         select_top_k=args.select_top_k,
+        drop_zero_gain=args.drop_zero_gain,
     )
 
     print("\n=== RESULTS ===")

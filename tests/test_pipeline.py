@@ -478,7 +478,7 @@ class TestCategorySequence(unittest.TestCase):
         pd.testing.assert_frame_equal(matrix, safe)
         pd.testing.assert_index_equal(matrix.columns, empty.columns)
         self.assertEqual(meta["audit"]["rows_dropped_future_leak"], 1)
-        self.assertEqual(matrix.shape, (6, 82))
+        self.assertEqual(matrix.shape, (6, 101))
         self.assertTrue(matrix.dtypes.eq(np.dtype("float32")).all())
         values = matrix.set_axis(targets["customer_id"])
         np.testing.assert_array_equal(values.loc[[1, 2], "ov_gmed_minus_14"], [-0.5, 0])
@@ -536,7 +536,7 @@ class TestCategorySequence(unittest.TestCase):
             "ov_pmed_in_100_105 ov_pmed_in_m15_m12 prim_n_rep prim_cnt_act prim_cnt_core "
             "prim_cnt_deadlag prim_min_pmed prim_max_pmed"
         ).split()
-        self.assertEqual(set(matrix.columns[39:]), set(expected_new))
+        self.assertEqual(set(matrix.columns[39:82]), set(expected_new))
         row = matrix.iloc[0]
         np.testing.assert_array_equal(
             row[["ov_eb3", "ov_eb4", "ov_eb5", "ov_eb6", "ov_fb0", "ov_fb1", "ov_fb2", "ov_fb3"]],
@@ -550,6 +550,53 @@ class TestCategorySequence(unittest.TestCase):
         np.testing.assert_array_equal(matrix["ov_pmed_ge_105"], [0, 0, 1, 0, 0])
         np.testing.assert_array_equal(matrix["ov_pmed_in_100_105"], [0, 0, 0, 1, 0])
         np.testing.assert_array_equal(matrix["ov_pmed_in_m15_m12"], [0, 0, 0, 0, 1])
+
+    def test_round6_diversity_partitions_run_positions_and_regimes(self) -> None:
+        histories = [
+            ([80, 60, 40, 20, 0], [0, 1, 0, 0, 1]),
+            ([80, 60, 40, 20, 0], [0, 0, 1, 2, 2]),
+            ([80, 60, 40, 20, 0], [0, 0, 0, 1, 2]),
+            ([52, 39, 26, 13, 0], [0, 1, 0, 0, 1]),
+            ([0], [1]),
+            ([], []),
+            ([0, 0], [0, 1]),
+        ]
+        targets = pd.DataFrame({"customer_id": range(len(histories)), "scoring_date": "2022-05-01"})
+        products = pd.DataFrame({
+            "product_id": [0, 1, 2], "category": ["CLOTHES", "FOOTWEAR", "ACCESSORIES"],
+            "brand": ["A", "B", "C"],
+        })
+        orders = pd.DataFrame([
+            (customer, customer * 10 + pos, pd.Timestamp("2022-04-17") - pd.Timedelta(days=age), product)
+            for customer, (ages, cats) in enumerate(histories)
+            for pos, (age, product) in enumerate(zip(ages, cats))
+        ], columns=["customer_id", "order_id", "order_date", "product_id"]).assign(
+            paid_price=10.0, loyalty_percent=0.0, discount_percent=0.0,
+        )
+        matrix, _ = build_feature_matrix(targets, orders, products, ["cat_seq"])
+        expected = {
+            "ov_ncat_last2": [2, 1, 2, 2, 1, 0, 2],
+            "ov_ncat_before_last3": [2, 1, 1, 2, 0, 0, 0],
+            "ov_ncat_before_last2": [2, 2, 1, 2, 0, 0, 0],
+            "ov_ncat_mid": [2, 3, 2, 2, 0, 0, 0],
+            "ov_n_cats_ge2": [2, 2, 1, 2, 0, 0, 0],
+            "ov_n_cats_ge3": [1, 0, 1, 1, 0, 0, 0],
+            "ov_dom_cat_cnt": [3, 2, 3, 3, 1, 0, 1],
+            "ov_second_cat_cnt": [2, 2, 1, 2, 0, 0, 1],
+            "ov_min_cat_cnt": [2, 1, 1, 2, 1, 0, 1],
+            "ov_last_cat_cnt": [2, 2, 1, 2, 1, 0, 1],
+            "ov_first_cat_cnt": [3, 2, 3, 3, 1, 0, 1],
+            "ov_first_is_dom": [1, 0, 1, 1, 1, 0, 1],
+            "ov_max_run_at_head": [0, 0, 1, 0, 1, 0, 0],
+            "ov_max_run_dist_tail": [1, 0, 2, 1, 0, 0, 0],
+            "ov_p_div_g": [0.3, 0.3, 0.3, -1 / 13, np.nan, np.nan, -14],
+            "ov_abs_p45": [39, 39, 39, 46, np.nan, np.nan, 59],
+            "ov_n5_2_2_act": [1, 0, 0, 0, 0, 0, 0],
+            "ov_last3_eq3_act": [0, 0, 1, 0, 0, 0, 0],
+            "ov_b3_is1_last3_2_act": [0, 1, 0, 0, 0, 0, 0],
+        }
+        self.assertTrue(matrix.columns.is_unique)
+        pd.testing.assert_frame_equal(matrix.iloc[:, 82:], pd.DataFrame(expected, dtype=np.float32))
 
 
 class TestPricingCategory(unittest.TestCase):
@@ -940,9 +987,18 @@ class TestInFoldCategoryPair(unittest.TestCase):
             "pmed_minus_ov c_prim_rec c_prim_gmed c_prim_pmed c_prim_in_z15 c_prim_in_core c_prim_in_deadlag "
             "c_first_ord_idx c_mean_pos_frac c_is_first_primary c_head_streak c_in_fh_cnt c_in_sh_cnt c_fh_share "
             "ov_eb3 ov_eb4 ov_fb0 ov_c0_eq_c3 ov_ncat_last3 ov_ncat_last4 ov_head_run ov_second_run "
-            "ov_same_fh ov_same_half_diff ov_u_active".split()
+            "ov_same_fh ov_same_half_diff ov_u_active ov_ncat_first2 ov_ncat_before_last3 ov_n_cats_ge2 "
+            "ov_last_cat_cnt ov_max_run_at_head ov_p_div_g ov_n5_2_2_act".split()
         ))
-        self.assertEqual(table.shape[1], 106)
+        self.assertEqual(table.shape[1], 113)
+        self.assertTrue(table.dtypes.eq(np.dtype("float32")).all())
+        lean = ["ov_ncat_first2", "ov_ncat_before_last3", "ov_n_cats_ge2", "ov_last_cat_cnt",
+                "ov_max_run_at_head", "ov_p_div_g", "ov_n5_2_2_act"]
+        seq, _ = build_feature_matrix(self.targets, self.orders, self.products, ["cat_seq"])
+        pd.testing.assert_frame_equal(
+            table[lean].droplevel("category"), seq[lean].set_axis(self.targets.customer_id)
+            .loc[table.index.get_level_values("customer_id")],
+        )
         np.testing.assert_allclose(
             table.loc[(1, "CLOTHES"), ["cnt", "ucnt", "rec", "gmed", "ov_nord", "ov_ncat", "ov_rec", "cnt_share", "rec_diff"]],
             [2, 2, 14, 20, 3, 2, 14, 2 / 3, 0],
@@ -1370,6 +1426,63 @@ class TestFoldFeatureSelection(unittest.TestCase):
             mutated = run(changed, Path(tmp) / "mutated")
         self.assertEqual(original[2:], [["signal", "brand"], ["signal", "brand"]])
         self.assertEqual(original[2:], mutated[2:])
+
+    def test_drop_zero_gain_keeps_categories_and_is_fold_local(self) -> None:
+        dates = np.repeat(["2022-01-01", "2022-02-01", "2022-03-01"], 80)
+        y = np.tile([0, 1], 120)
+        train = pd.DataFrame({"customer_id": np.arange(240), "scoring_date": dates, "target": y})
+        X = pd.DataFrame({
+            "signal": y,
+            "history": y * (dates != "2022-02-01"),
+            "constant": 1.0,
+            "dead_noise": np.where(np.arange(240) == 3, 0.437, 0.0),
+            "brand": pd.Categorical(["a"] * len(y)),
+        })
+        test = pd.DataFrame({"customer_id": np.arange(240, 245), "scoring_date": "2022-04-01"})
+        sample_sub = test[["customer_id"]].assign(score=0.5)
+        folds = [(np.flatnonzero(dates != date), np.flatnonzero(dates == date)) for date in np.unique(dates)]
+
+        def run(frame, root):
+            paths = PipelinePaths(
+                data_dir=root, cache_dir=root / "cache", experiments_dir=root / "experiments",
+                oof_dir=root / "oof", preds_dir=root / "preds", submissions_dir=root / "submissions",
+            )
+            with (
+                patch("src.experiment.make_stratified_cohort_folds", return_value=folds),
+                patch("src.experiment._select_fold_features", wraps=_select_fold_features) as select,
+                patch("src.experiment.create_model") as factory,
+            ):
+                model = factory.return_value
+                model.predict_proba.side_effect = lambda features: np.full(len(features), 0.5)
+                model.get_feature_importance.return_value = None
+                run_experiment(
+                    "pruned", frame, test, sample_sub, X, X.iloc[:5],
+                    drop_zero_gain=True, n_splits=3, seeds=[42, 1024], paths=paths,
+                )
+            self.assertEqual(select.call_count, 4)
+            for call, tr in zip(select.call_args_list, [tr for tr, _ in folds] + [folds[2][0]]):
+                selector_X, selector_y, categories, top_k, seed = call.args
+                pd.testing.assert_frame_equal(selector_X, X.iloc[tr])
+                np.testing.assert_array_equal(selector_y, frame.target.iloc[tr])
+                self.assertEqual((categories, top_k, seed), (["brand"], None, 42))
+            fit_columns = [call.args[0].columns.tolist() for call in model.fit.call_args_list]
+            self.assertEqual(fit_columns[:3], fit_columns[3:6])
+            self.assertEqual(fit_columns[6], fit_columns[7])
+            self.assertTrue(all(call.kwargs["cat_cols"] == ["brand"] for call in model.fit.call_args_list))
+            self.assertTrue(all("brand" in cols and "constant" not in cols and "dead_noise" not in cols
+                                for cols in fit_columns))
+            log = pd.read_csv(paths.experiments_dir / "log.csv").iloc[0]
+            self.assertAlmostEqual(log.n_features, sum(map(len, fit_columns[:3])) / 3)
+            self.assertIn("drop_zero_gain=True", log.notes)
+            return fit_columns
+
+        changed = train.copy()
+        changed.loc[dates == "2022-03-01", "target"] = 1 - changed.loc[dates == "2022-03-01", "target"]
+        with tempfile.TemporaryDirectory() as tmp:
+            original = run(train, Path(tmp) / "original")
+            mutated = run(changed, Path(tmp) / "mutated")
+        self.assertEqual(original[:3], [["signal", "brand"], ["signal", "history", "brand"], ["signal", "brand"]])
+        self.assertEqual(original[5:], mutated[5:])
 
 
 class TestMLPAndTopReranker(unittest.TestCase):

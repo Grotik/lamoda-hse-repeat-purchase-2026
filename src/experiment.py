@@ -89,13 +89,14 @@ def _with_fold_features(base: pd.DataFrame, added: pd.DataFrame) -> pd.DataFrame
 
 
 def _select_fold_features(
-    X_train: pd.DataFrame, y_train: np.ndarray, cat_cols: list[str], top_k: int, seed: int,
+    X_train: pd.DataFrame, y_train: np.ndarray, cat_cols: list[str], top_k: int | None, seed: int,
 ) -> list[str]:
-    """Rank features using an early-stopping split of the outer training rows."""
-    if top_k < len(cat_cols):
-        raise ValueError("select_top_k must accommodate all categorical features.")
-    if top_k >= X_train.shape[1]:
-        return list(X_train.columns)
+    """Keep top-K or positive-gain features using only the outer training rows."""
+    if top_k is not None:
+        if top_k < len(cat_cols):
+            raise ValueError("select_top_k must accommodate all categorical features.")
+        if top_k >= X_train.shape[1]:
+            return list(X_train.columns)
 
     rows = np.arange(len(X_train))
     try:
@@ -119,9 +120,14 @@ def _select_fold_features(
     )
     gain = selector.get_feature_importance(list(X_train.columns))
     assert gain is not None
-    ranked = gain.reindex(X_train.columns).sort_values(ascending=False, kind="stable").index
-    numeric = ranked.drop(cat_cols)
-    selected = set(cat_cols) | set(numeric[:top_k - len(cat_cols)])
+    if top_k is None:
+        numeric = gain.index[gain.gt(0)]
+    else:
+        ranked = gain.reindex(X_train.columns).sort_values(ascending=False, kind="stable").index
+        numeric = ranked.drop(cat_cols)[:top_k - len(cat_cols)]
+    selected = set(cat_cols) | set(numeric)
+    if not selected:
+        raise ValueError("drop_zero_gain left no features with positive gain or native categories.")
     return [column for column in X_train.columns if column in selected]
 
 
@@ -155,10 +161,14 @@ def run_experiment(
     infold_pair: InFoldCategoryPairTransformer | None = None,
     infold_basket: InFoldBasketSequenceTransformer | None = None,
     select_top_k: int | None = None,
+    drop_zero_gain: bool = False,
 ) -> ExperimentResult:
     """Run 5-fold stratified cohort CV + temporal holdout, save OOF/preds, and log."""
     if select_top_k is not None and select_top_k < 1:
         raise ValueError("select_top_k must be positive.")
+    if drop_zero_gain and select_top_k is not None:
+        raise ValueError("drop_zero_gain and select_top_k are mutually exclusive.")
+    select_features = drop_zero_gain or select_top_k is not None
     paths.ensure_output_dirs()
 
     # Align test feature columns strictly to train columns
@@ -201,7 +211,7 @@ def run_experiment(
                 X_tr = _with_fold_features(X_tr, added_tr)
                 X_va = _with_fold_features(X_va, added_va)
                 X_fold_test = _with_fold_features(X_fold_test, added_test)
-            if select_top_k is not None:
+            if select_features:
                 if fold_idx not in selected_columns:
                     selected_columns[fold_idx] = _select_fold_features(
                         X_tr, y_train[tr_idx], cat_cols, select_top_k, seed_list[0],
@@ -241,7 +251,7 @@ def run_experiment(
             )
             X_tr = _with_fold_features(X_tr, added_tr)
             X_va = _with_fold_features(X_va, added_va)
-        if select_top_k is not None:
+        if select_features:
             columns = _select_fold_features(X_tr, y_train[tr_t_idx], cat_cols, select_top_k, seed_list[0])
             X_tr, X_va = X_tr[columns], X_va[columns]
         for s in seed_list:
@@ -264,19 +274,24 @@ def run_experiment(
     mean_imp: pd.Series | None = None
     if importances:
         importance = pd.concat(importances, axis=1)
-        if select_top_k is not None:
+        if select_features:
             importance = importance.fillna(0.0)
         mean_imp = importance.mean(axis=1).sort_values(ascending=False)
         mean_imp.to_csv(paths.experiments_dir / f"{run_id}_importance.csv", header=True)
 
     # 4. Log structured experiment row
     per_date = cv_metrics.get("per_date_ap20", {})
+    n_features = len(feature_names)
+    selection_note = f"select_top_k={select_top_k}" if select_top_k is not None else ""
+    if drop_zero_gain:
+        n_features = sum(map(len, selected_columns.values())) / len(selected_columns)
+        selection_note = "drop_zero_gain=True"
     log_row = {
         "timestamp": datetime.now().isoformat(timespec="seconds"),
         "run_id": run_id,
         "model": model_name,
         "feature_blocks": ",".join([*(feature_blocks or []), *transformers]),
-        "n_features": len(feature_names),
+        "n_features": n_features,
         "mean_monthly_ap20": round(cv_metrics["mean_monthly_ap20"], 6),
         "jan_ap20": round(per_date.get("2022-01-01", float("nan")), 6)
         if "2022-01-01" in per_date
@@ -296,7 +311,7 @@ def run_experiment(
         "pr_auc": round(cv_metrics["pr_auc"], 6),
         "logloss": round(cv_metrics["logloss"], 6) if "logloss" in cv_metrics else "",
         "top20_tie_ratio": round(cv_metrics["top20_tie_ratio"], 6),
-        "notes": ", ".join(filter(None, (notes, f"select_top_k={select_top_k}" if select_top_k is not None else ""))),
+        "notes": ", ".join(filter(None, (notes, selection_note))),
     }
     append_experiment_log(log_row, paths.experiments_dir / "log.csv")
 
