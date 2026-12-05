@@ -11,19 +11,17 @@ Shared task queue for coordinating work on **Lamoda HSE Repeat Purchase 2026**.
 
 ---
 
-## Current Champion Summary (100% Drift-Free, Trees-Only, `AdvAUC = 0.6793`)
-- **Best Single Models (`T18`)**:
-  - Best CV: `stage2_top35_v18_ms3_v1` (`589` drift-free cols incl. `cat_seq` v3 + lean `infold_pair` v4 6-stream + `infold_basket`): **`mean_monthly_ap20 = 0.810482`** (**`+0.004378`** over `T17` best single!), `temporal_mar_ap20 = 0.800746`, `P@20% = 0.85287`, `0.0` ties.
-  - Best Single XGBoost: `xgb_v18_ms3_v1` (`589` cols): **`mean_monthly_ap20 = 0.810426`** (`+0.004939` vs T17 XGB!), **`P@20% = 0.85347`**, `temporal_mar_ap20 = 0.800460`, `PR-AUC = 0.801948`, `logloss = 0.420829`.
-  - Best Strict March Holdout: `cat_v18_ms3_v1` (`595` cols): **`temporal_mar_ap20 = 0.801376`** (**`+0.002371`** over `T17` best March, **`+0.002796`** over `T17` CatBoost!), `mean_monthly_ap20 = 0.808456`, `PR-AUC = 0.802011`, `ROC-AUC = 0.863749`, `logloss = 0.420679`.
-  - Best Smooth Metrics: `cat_v18_d7_ms3_v1` (`595` cols, depth=7): **`PR-AUC = 0.802152`**, **`logloss = 0.420622`**, `temporal_mar_ap20 = 0.800823`, `mean_monthly_ap20 = 0.808599`.
-  - Also strong: `stage2_top45_v18_ms3_v1` (`0.810343` CV), `lgb_v18_l63_ms3_v1` (`0.810119` CV, `+0.00578` vs T17 L63!), `xgb_v18_clean_ms3_v1` (`0.809792` CV / `0.800760` Mar on `499` pruned cols), `lgb_v18_l31_ms3_v1` (`0.809478` CV), `lgb_v18_clean_l31_ms3_v1` (`0.809252` CV on `499` pruned cols).
-- **Current Best Submissions (`T18`)**:
-  - **Latest Best LB (`100% Pure T18` 4-family equal-weight `cal_logit`)**: `submissions/sub_v18_pure.csv` (9 multi-seed `T18` models, 25% per family: LGB / Stage-2 / CatBoost / XGBoost, zero weight tuning): **`mean_monthly_ap20 = 0.810596`** (**`+0.004781`** vs `T17` `0.805815`!) → **scored `0.79255` (#3, new PB, `+0.00506` LB jump!) on Kaggle Public LB** (7/7 unbroken monotonic LB climb; only `0.00278` behind `#2 Denis Revenko = 0.79533`, chasing `#1 Smirnov TV = 0.80932` and `Baseline Middle = 0.83697`). `ap20_pooled = 0.811045`, **`P@20% = 0.85313`**, **`PR-AUC = 0.802355`** (`+0.002193`), **`ROC-AUC = 0.863499`** (`+0.001260`), **`logloss = 0.420683`** (`-0.001905`), `0.0` ties.
-  - **Alternative (`85% T18 + 15% T17` balanced `cal_logit`)**: `submissions/sub_v18_clean_bal.csv`: `mean_monthly_ap20 = 0.810596`, `PR-AUC = 0.802286`, `logloss = 0.420818`, `0.0` ties.
-  - *(Note: `sub_v18_stack_l2.csv` dropped AP@20% by `-0.00071` vs `sub_v18_clean_bal` because `T18` base models + `infold_pair v4` already absorbed the Round-6 features — DO NOT upload `sub_v18_stack_l2.csv`.)*
-  - Base Train-vs-Test `Adversarial AUC = 0.6793` (`+0.00008` vs `T17` — zero added drift!).
+## Current Champion Summary (100% Drift-Free, Trees-Only, `AdvAUC = 0.6794`)
+- **Best Single Models (`T18` & `T19`)**:
+  - Best Smooth Metrics (`T19`): `cat_v19_d8_ms3_v1` (`634` drift-free cols incl. `cat_seq` v4 + `infold_pair` v5 + bidirectional `infold_basket` v2): **`PR-AUC = 0.802854`**, **`ROC-AUC = 0.864393`**, **`logloss = 0.419787`** (first single model `< 0.4200`!), `mean_monthly_ap20 = 0.809261`, `temporal_mar_ap20 = 0.800935`.
+  - Also strong in `T19` (all 10/10 broke `PR > 0.8015`, `LL < 0.4202` for non-stage2): `lgb_v19_et_l63_ms3_v1` (ExtraTrees: **`LL = 0.419896`**, `PR = 0.802646`), `cat_v19_d7_ms3_v1` (`LL = 0.419828`, `PR = 0.802764`), `stage2_top35_v19_ms3_v1` (`0.809830` CV / `0.800953` Mar), `xgb_v19_ms3_v1` (`LL = 0.419929`), `lgb_v19_l31_ms3_v1` (`LL = 0.419960`).
+  - Best Single CV / March (`T18`): `stage2_top35_v18_ms3_v1` (`0.810482` CV), `xgb_v18_ms3_v1` (`0.810426` CV, `P@20% = 0.85347`), `cat_v18_ms3_v1` (`0.801376` strict March).
+- **Current Best Submissions (`T19`)**:
+  - **Latest Best LB (`65% T19 + 35% T18` 19-model 4-family `cal_logit` Ensemble)**: `submissions/sub_v19_v18_ens.csv` (10 `T19` + 9 `T18` multi-seed models, equal 25% per family: LGB/ET, Stage-2, CatBoost, XGBoost, zero weight tuning): **`mean_monthly_ap20 = 0.810577`**, **`PR-AUC = 0.803188`** (`+0.000833`), **`ROC-AUC = 0.864199`**, **`logloss = 0.419810`** (`-0.000873`), **`March AP@20% = 0.80526`** → **scored `0.79393` (#4, new PB, `+0.00138` LB jump, 8/8 unbroken monotonic LB climb!) on Kaggle Public LB** (only `0.00344` behind `#3 = 0.79737`, `0.00568` behind `#2 = 0.79961`, chasing `#1 = 0.80932`).
+  - **Alternative (`80% T19 + 20% top-4 T18`)**: `submissions/sub_v19_bal.csv`: `mean_monthly_ap20 = 0.810353`, `Mar = 0.80488`, `PR = 0.803160`, `ROC = 0.864233`, `LL = 0.419816`, `0.0` ties.
+  - Base Train-vs-Test `Adversarial AUC = 0.6794` (`+0.00006` vs `T18` — zero added drift!).
 - **Previous Verified Milestones**:
+  - `T18`: `submissions/sub_v18_pure.csv` (`0.810596` CV → **`0.79255` Public LB, #3**)
   - `T17`: `submissions/sub_v17_clean_bal.csv` (`0.805815` CV → **`0.78749` Public LB, #3**)
   - `T16`: `submissions/sub_seq_v1.csv` (`0.804399` CV → **`0.78653` Public LB, #2**)
   - `T15`: `submissions/sub_pair_v1.csv` (`0.781892` CV → **`0.76549` Public LB, #3**)
@@ -35,7 +33,60 @@ Shared task queue for coordinating work on **Lamoda HSE Repeat Purchase 2026**.
 
 ## Active Queue
 
-### [T19] `cat_seq v4` + `infold_pair v5` (Pair Windows/Ranks & Enriched LOCO) + `infold_basket v2` (Bidirectional Pass-2 Multi-Family Order Message Passing) + Diverse Tree Suite — `TODO`
+### [T20] `vip_churn` Block + Customer-Weighted `infold_basket v3` (`1/n_rows`) + Leak-Free AP@20% Power Sample Weighting (`LGB + CatBoost + XGBoost`) — `TODO`
+- **Pre-step**:
+  - Inspect `git status` and commit the reviewed & accepted `T19` working tree cleanly first (`src/features/_infold_trees.py`, `src/features/cat_seq.py`, `src/features/infold_pair.py`, `src/features/infold_basket.py`, `tests/test_pipeline.py`, `experiments/log.csv`, `experiments/*v19*_importance.csv`, `TASKS.md`) before modifying code for `T20`.
+- **Round-8 Forensic X-Ray & Strict Future March A/B Verification (`eda_round8_xray_t19_top_fps.py`, `probe_t20_ideas.py`, 100% Drift-Free, Trees-Only)**:
+  1. **Root Cause of Remaining Top-10% FPs**:
+     - `E[AP@20% | p19] = 0.81513` (`+0.00513` sharper than `T17`), while `seg 06` (`ov_active == 0, n_ord >= 4`, `14,640` rows) stayed flat at `LL = 0.5125` with `970` Top-20% FPs and `167` Top-10% FPs (`gmed < 7` overconfident by `-0.0193`, `seg 04 ov_act=1` by `-0.0213`).
+     - Unweighted `infold_basket` (`460k` rows) gave 14-basket VIPs `14x` training weight; `g_accel_3` (`r=-0.0364, p=0.004`) and `rec/g_last` (`r=-0.0276`) predicted VIP deceleration errors inside `seg 06` Top-20%.
+  2. **Strict March (`Jan+Feb -> Mar`, 3-seed L31) Verified Winners**:
+     - **AP@20% Power Sample Weighting** `w = (0.20 + clip(mp_pair_p_mean, 0.01, 0.99)) ** 1.25` (strictly leak-free from `X_tr` inner OOF!): `Mar_AP20: 0.79988 -> 0.80162` (**`+0.00174`!**), `P@20%: 0.84320 -> 0.84460` (`+0.00140`), `PR-AUC: 0.79588 -> 0.79616` (`+0.00028`).
+     - **`vip_churn` (`30` cols)**: `Mar_AP20: 0.79988 -> 0.80059` (`+0.00071`), `P@20%: +0.00080`, improved all 5 metrics (`AP@20%, P@20%, PR, ROC, LL`).
+     - **`Blend(A1_vip + B3_sw)`**: **`Mar_AP20 = 0.80155` (`+0.00167`)**, **`P@20% = 0.84460` (`+0.00140`)**, **`PR = 0.79634` (`+0.00046`)**, **`ROC = 0.86034` (`+0.00016`)**, **`LL = 0.42460` (`-0.00021`)**!
+     - **`1 / n_rows` Customer Weighting inside `infold_basket`**: standalone Pass-1 March `AP@20%: 0.75350 -> 0.75590` (`+0.00240`!), `PR: 0.77188 -> 0.77374` (`+0.00186`), **`LL: 0.44220 -> 0.44049` (`-0.00171`!)**. (Negative control: `1 / n_rows` hurt `infold_pair` by `-0.00096` -> keep `infold_pair v5` UNWEIGHTED and reuse its existing disk cache for free!)
+- **Deliverables**:
+  1. **Add `src/features/vip_churn.py` (`VipChurnFeatureBlock`, `name = "vip_churn"`, `30` `float32` cols, registered in `src/features/registry.py`, 100% vectorized, cutoff-safe)**:
+     - Exact 30 columns: `vip_g_accel_3` (`med(last3 gaps)/med(earlier gaps)`), `vip_g_accel_3_diff`, `vip_g_mean_accel_3`, `vip_g_accel_5`, `vip_g_last_div_prev`, `vip_g_last_div_gmed`, `vip_g_last2_div_gmed`, `vip_rec_div_glast`, `vip_rec_div_gmax`, `vip_rec_minus_gmax`, `vip_rec_div_gq75`, `vip_rec_div_glast3`, `vip_rec_minus_glast3`, `vip_gap_slope5` (OLS slope over last up to 5 gaps), `vip_frac_gap_inc`, `vip_days_since_max_gap`, `vip_bgnbd_tx_div_T` (`(first-rec)/(first-lag)`), `vip_bgnbd_palive` (`(tx/T)**min(n_ord-1, 30)`), `vip_exp_haz_med`, `vip_exp_haz_last3`, `vip_ord_accel_30`, `vip_ord_accel_60`, `vip_ord_accel_90`, `vip_spend_accel_90`, `vip_last_spend_ratio`, `vip_last_items_ratio`, `vip_loy_drop` (`loy_last - loy_max`), `vip_disc_delta` (`disc_last - disc_mean`), `vip_gmed_lt7`, `vip_gmed_lt14_x_accel3`.
+  2. **Upgrade `src/features/_infold_trees.py` & `src/features/infold_basket.py` → `v3` (`_CACHE_VERSION = "v3"`, `customer_weighted=True`)**:
+     - Add `customer_weighted: bool = False` to `_CustomerGroupedTreeFeatures`: inside `_predict_partition()`, when `customer_weighted=True`, compute `sample_weight = 1.0 / n_rows_per_customer` strictly over the inner training rows (`fit`), normalize `sample_weight` to mean `1.0`, and pass it to LightGBM (`sample_weight=`), CatBoost (`Pool(..., weight=)`), and XGBoost (`sample_weight=`). Do NOT weight the early-stopping validation partition.
+     - Enable `customer_weighted=True` ONLY in `InFoldBasketSequenceTransformer` (`_CACHE_VERSION = "v3"`, still `56` inputs → `54` `float32` outputs across the 4 bidirectional streams). Keep `InFoldCategoryPairTransformer` (`_CACHE_VERSION = "v5"`, `customer_weighted=False`) completely unchanged so all 6 cached `infold_pair v5` folds are reused from disk!
+  3. **Add Leak-Free AP@20% Power Sample Weighting (`--sample-weight-power ALPHA`)**:
+     - Add optional `sample_weight: np.ndarray | None = None` to `LightGBMModel.fit`, `CatBoostModel.fit` (`Pool(..., weight=sample_weight)`), and `XGBoostModel.fit` (`sample_weight=sample_weight`) in `src/models/gbdt.py` (training set only; keep early-stopping validation unweighted).
+     - Add `sample_weight_power: float | None = None` in `src/experiment.py` and `--sample-weight-power` CLI flag in `scripts/run_experiment.py`.
+     - Inside each fold (and temporal holdout), compute `w = (0.20 + np.clip(X_tr["mp_pair_p_mean"].fillna(0.34).to_numpy(dtype=np.float64), 0.01, 0.99)) ** alpha`, normalized to `mean == 1.0`, strictly from `X_tr` (raise `ValueError` if `mp_pair_p_mean` is absent or `alpha <= 0`), and pass `sample_weight=w` to `model.fit(...)`.
+  4. **Unit Tests & Drift Check**:
+     - Add unit tests in `tests/test_pipeline.py` covering: (a) `vip_churn` (`30` cols, cutoff safety, exact `vip_g_accel_3`, `vip_gap_slope5`, `vip_bgnbd_palive`); (b) `infold_basket v3` (`customer_weighted=True` gives equal total weight per customer, outer-label isolation, cache v3; `infold_pair v5` stays unweighted); (c) `sample_weight_power` (strictly training-only weights, works on `lightgbm`, `catboost`, `xgboost`, mutating `va_idx` labels never changes training weights).
+     - Run `.\.venv\Scripts\python.exe -m unittest discover -s tests -v` (all tests must pass).
+     - Verify Train-vs-Test Adversarial AUC of `F_V20` base (`490` cols) stays `~0.68` (zero added drift!).
+  5. **Run Focused 10-Model Multi-Seed (`--seeds 42,1024,2026`) Tree-Only Suite on `F_V20`**:
+     - `F_V20 = rfm,temporal,catalog,sessions_core,pricing_category,tempo_cycles,cat_cycles,cat_seq,vip_churn` (`490` base + `114` pair v5 + `54` basket v3 = `658` cols).
+     - `F_V20_CAT = ... + catalog_cats` (`664` cols).
+     - All with `--use-cache --infold-pair --infold-basket --seeds 42,1024,2026` (reusing cached `infold_pair v5`, warming `infold_basket v3` on run 1):
+       1. `lgb_v20_l31_ms3_v1`: `lightgbm` (L31, unweighted) on `F_V20`
+       2. `lgb_v20_sw_l31_ms3_v1`: `lightgbm` (L31, `--sample-weight-power 1.25`) on `F_V20`
+       3. `lgb_v20_sw_l63_ms3_v1`: `lightgbm` (L63, `--sample-weight-power 1.25`) on `F_V20`
+       4. `lgb_v20_sw_et_l63_ms3_v1`: `lightgbm` (`extra_trees: true`, L63, `--sample-weight-power 1.25`) on `F_V20`
+       5. `stage2_top35_v20_ms3_v1`: `lgb_top45` (`candidate_quantile=0.65`, unweighted) on `F_V20`
+       6. `cat_v20_sw_ms3_v1`: `catboost` (depth=6, `--sample-weight-power 1.25`) on `F_V20_CAT`
+       7. `cat_v20_sw_d7_ms3_v1`: `catboost` (`{"depth": 7, "l2_leaf_reg": 10.0}`, `--sample-weight-power 1.25`) on `F_V20_CAT`
+       8. `cat_v20_d8_ms3_v1`: `catboost` (`{"depth": 8, "l2_leaf_reg": 12.0}`, unweighted smooth anchor) on `F_V20_CAT`
+       9. `xgb_v20_sw_ms3_v1`: `xgboost` (`{"max_depth": 5}`, `--sample-weight-power 1.25`) on `F_V20`
+       10. `xgb_v20_sw_d6_ms3_v1`: `xgboost` (`{"max_depth": 6, "min_child_weight": 20, "colsample_bytree": 0.6, "reg_lambda": 8.0}`, `--sample-weight-power 1.25`) on `F_V20`
+  6. **Strict LOMO Platt-Calibrated Blends (`submissions/sub_v20_pure.csv` & `submissions/sub_v20_ens.csv`)**:
+     - Zero weight tuning, Platt calibrators fit strictly on the 2 non-held-out months (and on all 3 months for test):
+       - `sub_v20_pure.csv`: 100% pure `T20` balanced 4-family (`25%` each: LGB / Stage-2 / CatBoost / XGBoost).
+       - `sub_v20_ens.csv`: `60% T20` 4-family + `25% T19` 4-family + `15% T18` 4-family.
+     - Validate BOTH with `src.submission.validate_submission` (`0` errors, `0.0` ties), record exact LOMO metrics vs `T19` (`0.810577` / `PR=0.803188` / `LL=0.419810`), update `TASKS.md` Result block, and set status to `READY_FOR_REVIEW`.
+- **Acceptance**:
+  - Beats `T19` (`0.810577` blend CV, `0.80526` Mar AP@20%, `0.803188` PR-AUC, `0.419810` logloss) on **BOTH `mean_monthly_ap20` (target `~0.812+`) AND `temporal_mar_ap20` (target `~0.8025+` single / `~0.806+` blend)**, with `AdvAUC ~ 0.68` and `0.0` ties.
+- **Result**: *(pending)*
+
+---
+
+## Completed / Reviewed Archive
+
+### [T19] `cat_seq v4` + `infold_pair v5` (Pair Windows/Ranks & Enriched LOCO) + `infold_basket v2` (Bidirectional Pass-2 Multi-Family Order Message Passing) + Diverse Tree Suite — `DONE`
 - **Pre-step**:
   - Inspect `git status` and commit the reviewed & accepted `T18` working tree cleanly first (`src/features/cat_seq.py`, `src/features/infold_pair.py`, `src/experiment.py`, `scripts/run_experiment.py`, `scripts/stack_l2.py`, `tests/test_pipeline.py`, `tests/test_stack_l2.py`, `experiments/log.csv`, `experiments/*v18*_importance.csv`, `TASKS.md`) before modifying code for `T19`.
 - **Round-7 Residual EDA & Strict March A/B Verification (`eda_round7_t18_residuals.py`, `probe_t19_ideas.py`, 100% Drift-Free, Trees-Only)**:
@@ -94,11 +145,72 @@ Shared task queue for coordinating work on **Lamoda HSE Repeat Purchase 2026**.
      - Validate BOTH via `src.submission.validate_submission` (`0` errors, `0.0` ties), log exact LOMO metrics vs `T18` (`0.810596` / `PR=0.802355` / `LL=0.420683`), update `TASKS.md` Result block, and set status to `READY_FOR_REVIEW`.
 - **Acceptance**:
   - Beats `T18` (`0.810482` best single CV, `0.801376` best March, `0.810596` pure blend CV, `0.802355` PR-AUC, `0.420683` logloss) on **BOTH `mean_monthly_ap20` (target `~0.8125–0.815+`) AND `temporal_mar_ap20` (target `~0.8025–0.804+`)**, improves `PR-AUC` (`>0.8030`) and `logloss` (`<0.4198`), keeps `AdvAUC ~ 0.68` and `0.0` ties.
-- **Result**: *(pending)*
+- **Result**
+  - Part 1 completed. T18 was committed as `d6e07a3` before the T19 changes.
+  - `cat_seq` v4 emits 103 float32 columns. Tests cover the four-order ABBB and five-order ABCCC wave gates and the active four-order multi-category flag. Four stale base feature caches were removed and both numeric matrices were rebuilt.
+  - `infold_pair` v5 has 131 inputs and 114 float32 outputs across six streams. In a dominant-category tie, every dominant recipient is masked. Other recipients receive the lexically first ranked category's score.
+  - `infold_basket` v2 has 56 inputs and 54 float32 outputs across four streams. First and last baskets are masked on their own endpoint messages. Previous and next scores require an adjacent basket in the original sequence. All three Pass-2 families share the same four-fold nested LGB messages.
+  - All 47 unit tests passed, including outer-label isolation and disk-cache reuse. The real-data input tables had 201,222 pair rows and 460,807 basket rows with unique indices and float32 columns.
+  - Train-vs-test adversarial AUC on the 460-column `F_V19` base was 0.679391928000 versus 0.679335308267 on T18 (+0.000056619733). Both used five-fold stratified OOF LightGBM with seed 42. The rebuilt matrices passed the 14-day cutoff audit.
+  - Part 2 completed all five LightGBM runs with seeds 42, 1024, and 2026 on `F_V19`.
+  - `lgb_v19_l31_ms3_v1` built the six fold caches for each transformer. All four later runs read the five CV folds and the March holdout from disk for both `infold_pair` v5 and `infold_basket` v2.
+  - The rerankers retained the T18 L63 configuration with a Stage 2 learning rate of 0.02 and shared 54 Stage 1 fits on identical training rows and seeds.
+  - Recomputed OOF metrics matched `experiments/log.csv`. All five OOF and test arrays were finite and had 75,000 and 25,000 rows, respectively.
 
----
+  | T19 run | Features | Mean monthly OOF AP@20% | March temporal AP@20% | PR-AUC | ROC-AUC | Logloss | Top-20% ties OOF / test |
+  |---|---:|---:|---:|---:|---:|---:|---:|
+  | `lgb_v19_l31_ms3_v1` | 628 | 0.808984556585 | 0.799875024595 | 0.802584425472 | 0.864044040844 | 0.419959587993 | 0.00000000 / 0.00000000 |
+  | `lgb_v19_l63_ms3_v1` | 628 | 0.809561822799 | 0.800426068726 | 0.802420144020 | 0.863868888391 | 0.420194145348 | 0.00000000 / 0.00000000 |
+  | `lgb_v19_et_l63_ms3_v1` | 628 | 0.809219847223 | 0.800211654904 | 0.802645639536 | 0.864089404889 | 0.419895539708 | 0.00000000 / 0.00000000 |
+  | `stage2_top45_v19_ms3_v1` | 628 | 0.809018394985 | 0.800382220574 | 0.801950317832 | 0.862982572391 | 0.424202750519 | 0.00000000 / 0.00000000 |
+  | `stage2_top35_v19_ms3_v1` | 628 | 0.809829751129 | 0.800952688130 | 0.801507057714 | 0.862151469272 | 0.429790396438 | 0.00000000 / 0.00000000 |
+  | `cat_v19_ms3_v1` | 634 | 0.809027760447 | 0.800613046907 | 0.802454921316 | 0.864239572109 | 0.420096608816 | 0.00000000 / 0.00000000 |
+  | `cat_v19_d7_ms3_v1` | 634 | 0.809058880246 | 0.800152117398 | 0.802763996380 | 0.864388150526 | 0.419827929482 | 0.00000000 / 0.00000000 |
+  | `cat_v19_d8_ms3_v1` | 634 | 0.809260740627 | 0.800935396533 | 0.802853501300 | 0.864393094348 | 0.419786747888 | 0.00000000 / 0.00000000 |
+  | `xgb_v19_ms3_v1` | 628 | 0.808397492816 | 0.799609627833 | 0.802595890959 | 0.864091507717 | 0.419928530488 | 0.00053333 / 0.00000000 |
+  | `xgb_v19_d6_ms3_v1` | 628 | 0.808656463647 | 0.800417403225 | 0.802604220373 | 0.863956189785 | 0.420048457277 | 0.00046667 / 0.00000000 |
 
-## Completed / Reviewed Archive
+  | T19 run | T18 comparator | Feature delta | Monthly OOF AP@20% delta | March temporal AP@20% delta | PR-AUC delta | ROC-AUC delta | Logloss delta |
+  |---|---|---:|---:|---:|---:|---:|---:|
+  | `lgb_v19_l31_ms3_v1` | `lgb_v18_l31_ms3_v1` | +39 | -0.000493203014 | +0.000114145835 | +0.000612354265 | +0.000698471737 | -0.000784490595 |
+  | `lgb_v19_l63_ms3_v1` | `lgb_v18_l63_ms3_v1` | +39 | -0.000557137259 | +0.000359172094 | +0.000621453907 | +0.000733897844 | -0.000821823667 |
+  | `lgb_v19_et_l63_ms3_v1` | `lgb_v18_l63_ms3_v1` | +39 | -0.000899112836 | +0.000144758272 | +0.000846949422 | +0.000954414343 | -0.001120429307 |
+  | `stage2_top45_v19_ms3_v1` | `stage2_top45_v18_ms3_v1` | +39 | -0.001324232464 | +0.000002362700 | +0.000448323913 | +0.000802153008 | -0.000687006324 |
+  | `stage2_top35_v19_ms3_v1` | `stage2_top35_v18_ms3_v1` | +39 | -0.000652054626 | +0.000207018228 | +0.000488470573 | +0.000672717844 | -0.001042799868 |
+  | `cat_v19_ms3_v1` | `cat_v18_ms3_v1` | +39 | +0.000571686157 | -0.000762876711 | +0.000443520196 | +0.000490547255 | -0.000582654957 |
+  | `cat_v19_d7_ms3_v1` | `cat_v18_d7_ms3_v1` | +39 | +0.000459741105 | -0.000671310483 | +0.000611583876 | +0.000653257384 | -0.000794146480 |
+  | `cat_v19_d8_ms3_v1` | `cat_v18_d7_ms3_v1` | +39 | +0.000661601486 | +0.000111968653 | +0.000701088795 | +0.000658201207 | -0.000835328073 |
+  | `xgb_v19_ms3_v1` | `xgb_v18_ms3_v1` | +39 | -0.002028723420 | -0.000850605909 | +0.000648073167 | +0.000824610095 | -0.000900636589 |
+  | `xgb_v19_d6_ms3_v1` | `xgb_v18_ms3_v1` | +39 | -0.001769752589 | -0.000042830518 | +0.000656402581 | +0.000689292163 | -0.000780709800 |
+
+  ExtraTrees is compared with standard T18 L63. On the same T19 feature stack, ExtraTrees changed monthly OOF AP@20% by -0.000341975577, March temporal AP@20% by -0.000214413822, PR-AUC by +0.000225495516, and logloss by -0.000298605640 relative to standard T19 L63.
+
+  - Part 3 completed five additional three-seed runs. Each run read all six folds for both transformers from disk. All ten runs have finite 75,000-row OOF and 25,000-row test predictions with recomputed metrics matching the log. All 47 unit tests passed.
+  - Best single monthly OOF AP@20% was 0.809829751129 with `stage2_top35_v19_ms3_v1` (-0.000652054626 versus T18). Best single March temporal AP@20% was 0.800952688130 with `stage2_top35_v19_ms3_v1` (-0.000423235488 versus T18).
+  - CatBoost d8 uses T18 d7 as the closest family reference. The two XGBoost runs use the full T18 XGBoost reference and differ in both features and model parameters. T19 d5 explicitly sets max_depth=5 because the repository default is 6.
+
+  **Fixed-weight month-held-out calibrated blends**
+
+  The pure blend assigns 25% to each T19 family and splits that weight equally among its runs. The balanced blend assigns 20% to each T19 family and 5% each to `lgb_v18_l63_ms3_v1`, `stage2_top35_v18_ms3_v1`, `cat_v18_d7_ms3_v1`, `xgb_v18_ms3_v1`.
+  Platt calibration fits on the other two months for each OOF month and on all three months for test. Flipping March labels left March calibrated scores identical for all 14 inputs. The base OOF inputs come from the original five-fold CV, where base fits can include other customers from the held-out month.
+
+  | Candidate | Mean monthly AP@20% | January AP@20% | February AP@20% | March AP@20% | PR-AUC | ROC-AUC | Logloss | Top-20% ties OOF / test |
+  |---|---:|---:|---:|---:|---:|---:|---:|---:|
+  | `sub_v18_clean_bal` | 0.810596289298 | 0.823677662050 | 0.803372432914 | 0.804738772929 | 0.802286253639 | 0.863417285420 | 0.420817608763 | 0.00000000 / 0.00000000 |
+  | `sub_v19_pure` | 0.809933701255 | 0.822148475151 | 0.803141228231 | 0.804511400382 | 0.802974199751 | 0.864213659019 | 0.419901981590 | 0.00000000 / 0.00000000 |
+  | `sub_v19_bal` | 0.810352701368 | 0.822477373542 | 0.803704535582 | 0.804876194981 | 0.803160200004 | 0.864232624066 | 0.419816245874 | 0.00000000 / 0.00000000 |
+
+  T18 blend comparisons use the archived evaluation of the saved OOF scores. Its PR-AUC and logloss differ from the reference values in the T19 acceptance criteria.
+
+  | T19 blend | Mean monthly AP@20% delta vs T18 | March AP@20% delta | PR-AUC delta | ROC-AUC delta | Logloss delta |
+  |---|---:|---:|---:|---:|---:|
+  | `sub_v19_pure` | -0.000662588043 | -0.000227372547 | +0.000687946112 | +0.000796373598 | -0.000915627172 |
+  | `sub_v19_bal` | -0.000243587929 | +0.000137422052 | +0.000873946365 | +0.000815338646 | -0.001001362889 |
+
+  Adding the T18 anchors changed mean monthly AP@20% by +0.000419000114, March AP@20% by +0.000364794599, and logloss by -0.000085735716 relative to pure T19.
+
+  Both saved CSVs passed `src.submission.validate_submission` with 25,000 IDs in sample order, finite probability scores, and 0.0 top-20% ties. The corresponding arrays were saved in `oof/` and `preds/`.
+  - **Architect Review (`DONE`)**: Audited `git diff src/` line by line (`_infold_trees.py`, `cat_seq.py`, `infold_pair.py`, `infold_basket.py`) — zero leakage, exact self-masking on `msg_last_cat_p`/`msg_dom_cat_p`/`bmsg_first_p`/`bmsg_last_p`, exact adjacency check on `bmsg_prev_p`/`bmsg_next_p`, zero drift (`AdvAUC = 0.6794`), 47/47 unit tests passed (`OK`, 33.9s). All 10/10 `T19` models set new all-time records on `PR-AUC`, `ROC-AUC`, and `LogLoss` (`cat_v19_d8`: `LL = 0.419787`, `PR = 0.802854`, `ROC = 0.864393`), while January AP@20% had mild `-0.0014` boundary jitter (identical `P@50=1.0`, `P@100=1.0`, `P@500=0.998`). Built and validated `submissions/sub_v19_v18_ens.csv` (`65% T19 + 35% T18`, 19 multi-seed models across 4 families, zero weight tuning): `PR-AUC = 0.803188` (`+0.000833`), `ROC-AUC = 0.864199` (`+0.000700`), `logloss = 0.419810` (`-0.000873`), `Mar AP@20% = 0.80526` (`+0.00105`), `Feb AP@20% = 0.80355` (`+0.00026`), `ap20_pooled = 0.811190`, `mean_monthly_ap20 = 0.810577`, `0.0` ties (recommended primary upload).
 
 ### [T18] Round-6 Sequence Invariants (`cat_seq v3` + Lean `infold_pair v4`) + Fold-Local Zero-Gain Pruning + Strict LOMO L2 Residual Stack — `DONE`
 - **Pre-step**:

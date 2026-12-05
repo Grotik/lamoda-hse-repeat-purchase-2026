@@ -203,7 +203,7 @@ def sequence_invariants(
     by_customer = ordered_counts.groupby(level=ID_COL, sort=False)
     dominant = ordered_counts.reset_index().drop_duplicates(ID_COL).set_index(ID_COL)["primary"]
     first = seq.loc[seq["ord"].eq(0)].set_index(ID_COL)["primary"].reindex(customers)
-    last = seq.loc[seq["rev"].eq(0)].set_index(ID_COL)["primary"].reindex(customers)
+    last = seq.loc[seq["rev"].eq(0)].set_index(ID_COL).reindex(customers)
 
     def endpoint_count(labels: pd.Series) -> np.ndarray:
         keys = pd.MultiIndex.from_arrays([customers, labels], names=category_counts.index.names)
@@ -216,7 +216,7 @@ def sequence_invariants(
         "ov_second_cat_cnt": ordered_counts.loc[by_customer.cumcount().eq(1)].droplevel("primary")
         .reindex(customers, fill_value=0),
         "ov_min_cat_cnt": by_customer.min().reindex(customers, fill_value=0),
-        "ov_last_cat_cnt": endpoint_count(last),
+        "ov_last_cat_cnt": endpoint_count(last["primary"]),
         "ov_first_cat_cnt": endpoint_count(first),
         "ov_first_is_dom": first.notna() & first.eq(dominant.reindex(customers)).fillna(False),
     }
@@ -230,6 +230,7 @@ def sequence_invariants(
     phase = overall["ov_pmed"]
     median = overall["ov_gmed"]
     active = median.ge(14) & _in_zone(phase)
+    orders = overall["ov_nord"]
     return pd.DataFrame({
         **diversity,
         **partition,
@@ -240,6 +241,9 @@ def sequence_invariants(
         "ov_n5_2_2_act": overall["ov_nord"].eq(5) & first2.eq(2) & last3.eq(2) & active,
         "ov_last3_eq3_act": last3.eq(3) & active,
         "ov_b3_is1_last3_2_act": diversity["ov_ncat_before_last3"].eq(1) & last3.eq(2) & active,
+        "ov_wave_on_exact": orders.isin([2, 3]) | partition["ov_dom_cat_cnt"].eq(orders)
+        | (orders.ge(5) & last["run_len"].ge(3)),
+        "ov_n4_multi_act": orders.eq(4) & partition["ov_dom_cat_cnt"].lt(4) & active,
     }, index=customers)
 
 

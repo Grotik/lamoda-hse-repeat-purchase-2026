@@ -9,7 +9,7 @@ import pandas as pd
 
 from src.config import ID_COL, LAG_DAYS
 from src.data import prepare_customer_orders
-from src.features._infold_trees import _CustomerGroupedTreeFeatures
+from src.features._infold_trees import _CustomerGroupedTreeFeatures, _leave_one_out_scores
 from src.features.base import build_order_baskets
 from src.features.cat_seq import (
     basket_sequence, deep_sequence_features, overall_cycles, primary_category_cycles,
@@ -18,7 +18,7 @@ from src.features.cat_seq import (
 
 
 _PAIR_KEYS = [ID_COL, "category"]
-_CACHE_VERSION = "v4"
+_CACHE_VERSION = "v5"
 _PIVOT_CATEGORIES = {
     "CLOTHES": "cl",
     "FOOTWEAR": "fw",
@@ -31,6 +31,9 @@ _LEAN_SEQUENCE_INPUTS = [
     "ov_head_run", "ov_second_run", "ov_same_fh", "ov_same_half_diff", "ov_u_active",
     "ov_ncat_first2", "ov_ncat_before_last3", "ov_n_cats_ge2", "ov_last_cat_cnt",
     "ov_max_run_at_head", "ov_p_div_g", "ov_n5_2_2_act",
+    "ov_last3_eq3_act", "ov_b3_is1_last3_2_act", "ov_dom_cat_cnt", "ov_second_cat_cnt",
+    "ov_min_cat_cnt", "ov_n_cats_ge3", "ov_max_run_dist_tail", "ov_abs_p45", "ov_ncat_last2",
+    "ov_wave_on_exact", "ov_n4_multi_act",
 ]
 
 
@@ -141,6 +144,11 @@ def _pair_features(orders: pd.DataFrame, category_vocabulary: pd.Index, lag_days
         sequence.loc[sequence["rev"].lt(3)].groupby(ID_COL)["primary"]
         .nunique().reindex(overall.index, fill_value=0)
     )
+    invariants = sequence_invariants(
+        sequence, overall, deep["ov_ncat_first2"], deep["ov_ncat_last3"],
+        cycles["pcnt"].rename_axis(index={"category": "primary"}),
+    )
+    lean = deep.join(invariants)[_LEAN_SEQUENCE_INPUTS]
     overall = overall.join(context)
     primary = sequence.loc[sequence["primary"].notna()].rename(columns={"primary": "category"})
     rev = primary["rev"]
@@ -150,6 +158,8 @@ def _pair_features(orders: pd.DataFrame, category_vocabulary: pd.Index, lag_days
         first=primary["ord"].eq(0),
         head_streak=primary["run_len"].where(primary["ord"].eq(0), 0),
         second_half=~primary["first_half"],
+        first2=primary["ord"].lt(2), before_last3=rev.ge(3),
+        longest_run_end=rev.eq(primary[ID_COL].map(invariants["ov_max_run_dist_tail"])),
     ).groupby(_PAIR_KEYS, observed=True).agg(
         c_prim_cnt=("rev", "size"), c_n_since_last=("rev", "min"),
         c_prim_last3=("last3", "sum"), c_prim_last4=("last4", "sum"),
@@ -158,15 +168,15 @@ def _pair_features(orders: pd.DataFrame, category_vocabulary: pd.Index, lag_days
         c_first_ord_idx=("ord", "min"), c_mean_pos_frac=("pos_frac", "mean"),
         c_is_first_primary=("first", "max"), c_head_streak=("head_streak", "max"),
         c_in_fh_cnt=("first_half", "sum"), c_in_sh_cnt=("second_half", "sum"),
+        c_cnt_first2=("first2", "sum"), c_cnt_before_last3=("before_last3", "sum"),
+        c_is_max_run_cat=("longest_run_end", "max"),
     ).astype(np.float32)
-    invariants = sequence_invariants(
-        sequence, overall, deep["ov_ncat_first2"], deep["ov_ncat_last3"],
-        primary_stats["c_prim_cnt"].rename_axis(index={"category": "primary"}),
-    )
-    lean = deep.join(invariants)[_LEAN_SEQUENCE_INPUTS]
+    ranks = primary_stats["c_prim_cnt"].groupby(level=ID_COL).rank(method="min", ascending=False)
     primary_stats = primary_stats.reindex(stats.index)
     primary_counts = primary_stats.columns.drop(["c_n_since_last", "c_first_ord_idx", "c_mean_pos_frac"])
     primary_stats[primary_counts] = primary_stats[primary_counts].fillna(0)
+    primary_stats["c_prim_rank"] = ranks.reindex(stats.index, fill_value=99)
+    primary_stats["c_is_dom_prim"] = primary_stats["c_prim_rank"].eq(1)
     primary_stats["c_fh_share"] = primary_stats["c_in_fh_cnt"] / primary_stats["c_prim_cnt"].where(
         primary_stats["c_prim_cnt"].gt(0)
     )
@@ -180,6 +190,8 @@ def _pair_features(orders: pd.DataFrame, category_vocabulary: pd.Index, lag_days
         cnt_eq_nord=stats["cnt"].eq(stats["ov_nord"]),
         rec_diff=stats["rec"] - stats["ov_rec"],
         pmed_minus_ov=stats["pmed"] - stats["ov_pmed"],
+        c_p_div_g=stats["c_prim_pmed"] / stats["c_prim_gmed"].clip(lower=1.0),
+        c_prim_abs_p45=(stats["c_prim_pmed"] - 45.0).abs(),
     ).astype(np.float32)
 
 
@@ -226,22 +238,16 @@ def _aggregate_scores(pairs: pd.DataFrame, scores: np.ndarray, extended: bool = 
 def _loco_messages(pairs: pd.DataFrame, scores: np.ndarray) -> pd.DataFrame:
     """Build leave-one-category-out messages without including the recipient's score."""
     p = pd.Series(np.clip(scores, 1e-6, 1.0 - 1e-6), index=pairs.index)
-    z = np.log(p) - np.log1p(-p)
-    by_customer = p.groupby(level=ID_COL, sort=False)
-    count = by_customer.transform("size")
-    other_count = count.sub(1).where(count.gt(1))
-    low, high = by_customer.transform("min"), by_customer.transform("max")
-    ranks = by_customer.rank(method="first")
-    second_min = p.where(ranks.eq(2)).groupby(level=ID_COL, sort=False).transform("max")
-    second_max = p.where(ranks.eq(count.sub(1))).groupby(level=ID_COL, sort=False).transform("max")
-    other_z = z.groupby(level=ID_COL, sort=False).transform("sum") - z
-    return pd.DataFrame({
-        "msg_other_p_min": low.where(p.ne(low), second_min),
-        "msg_other_p_max": high.where(p.ne(high), second_max),
-        "msg_other_p_mean": (by_customer.transform("sum") - p) / other_count,
-        "msg_other_z_mean": other_z / other_count,
-        "msg_other_z_sum": other_z,
-    }, index=pairs.index).astype(np.float32)
+    last = pairs["is_last_primary"].eq(1)
+    dominant = pairs["c_is_dom_prim"].eq(1)
+    ids = p.index.get_level_values(ID_COL).to_series(index=p.index)
+    last_score = p.loc[last].droplevel("category")
+    # All rank-one recipients are masked. Other rows receive the first tied category in index order.
+    dominant_score = p.loc[dominant].sort_index(level="category").groupby(level=ID_COL, sort=False).first()
+    return _leave_one_out_scores(p).add_prefix("msg_other_").assign(
+        msg_last_cat_p=ids.map(last_score).mask(last),
+        msg_dom_cat_p=ids.map(dominant_score).mask(dominant),
+    ).astype(np.float32)
 
 
 class InFoldCategoryPairTransformer(_CustomerGroupedTreeFeatures):
@@ -284,31 +290,8 @@ class InFoldCategoryPairTransformer(_CustomerGroupedTreeFeatures):
                 second_pass.extend([("cat", "mpc_"), ("xgb", "mpx_")])
             score_p1 = np.mean(first_pass_scores, axis=0)
             for (family, prefix), (train_p, score_p) in zip(
-                second_pass, self._message_pass(train_pairs, train, y, score_pairs, score_p1, second_pass),
+                second_pass, self._message_pass(train_pairs, train, y, score_pairs, score_p1, second_pass, _loco_messages),
             ):
                 train_blocks.append(_aggregate_scores(train_pairs, train_p, extended=family == "lgb").add_prefix(prefix))
                 score_blocks.append(_aggregate_scores(score_pairs, score_p, extended=family == "lgb").add_prefix(prefix))
         return pd.concat(train_blocks, axis=1), pd.concat(score_blocks, axis=1)
-
-    def _message_pass(
-        self, train_pairs: pd.DataFrame, train: pd.Index, y: np.ndarray, score_pairs: pd.DataFrame,
-        score_p1: np.ndarray, streams: list[tuple[str, str]],
-    ) -> list[tuple[np.ndarray, np.ndarray]]:
-        seed = self.seed + 1000
-        ids = train_pairs.index.get_level_values(ID_COL)
-        score = score_pairs.join(_loco_messages(score_pairs, score_p1))
-        oof = np.empty((len(streams), len(train_pairs)), dtype=np.float64)
-        score_sum = np.zeros((len(streams), len(score)), dtype=np.float64)
-        for k, (tr, va) in enumerate(self._folds(train, y, seed)):
-            held = ids.isin(train[va])
-            fit, valid = train_pairs.loc[~held], train_pairs.loc[held]
-            # One nested first pass makes messages for every family without learning held-out customers.
-            fit_p1, valid_p1 = self._crossfit("lgb", fit, train[tr], y[tr], valid, self.seed, n_splits=4)
-            fit = fit.join(_loco_messages(fit, fit_p1))
-            valid = valid.join(_loco_messages(valid, valid_p1))
-            scored = pd.concat([valid, score])
-            for stream, (family, _) in enumerate(streams):
-                prediction = self._predict_partition(family, fit, train[tr], y[tr], scored, seed + k)
-                oof[stream, held] = prediction[:len(valid)]
-                score_sum[stream] += prediction[len(valid):]
-        return list(zip(oof, score_sum / self.n_inner_splits))

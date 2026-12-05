@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -28,6 +29,26 @@ _MODEL_PARAMS = {
     "n_jobs": 6,
     "verbose": -1,
 }
+
+
+def _leave_one_out_scores(p: pd.Series) -> pd.DataFrame:
+    """Summarize other rows' probabilities and logits within each customer."""
+    z = np.log(p) - np.log1p(-p)
+    by_customer = p.groupby(level=ID_COL, sort=False)
+    count = by_customer.transform("size")
+    other_count = count.sub(1).where(count.gt(1))
+    low, high = by_customer.transform("min"), by_customer.transform("max")
+    ranks = by_customer.rank(method="first")
+    second_min = p.where(ranks.eq(2)).groupby(level=ID_COL, sort=False).transform("max")
+    second_max = p.where(ranks.eq(count.sub(1))).groupby(level=ID_COL, sort=False).transform("max")
+    other_z = z.groupby(level=ID_COL, sort=False).transform("sum") - z
+    return pd.DataFrame({
+        "p_min": low.where(p.ne(low), second_min),
+        "p_max": high.where(p.ne(high), second_max),
+        "p_mean": (by_customer.transform("sum") - p) / other_count,
+        "z_mean": other_z / other_count,
+        "z_sum": other_z,
+    }, index=p.index)
 
 
 class _CustomerGroupedTreeFeatures:
@@ -111,6 +132,29 @@ class _CustomerGroupedTreeFeatures:
             inner_oof[held] = prediction[:len(valid)]
             score_sum += prediction[len(valid):]
         return inner_oof, score_sum / (n_splits or self.n_inner_splits)
+
+    def _message_pass(
+        self, train_rows: pd.DataFrame, train: pd.Index, y: np.ndarray, score_rows: pd.DataFrame,
+        score_p1: np.ndarray, streams: list[tuple[str, str]],
+        messages: Callable[[pd.DataFrame, np.ndarray], pd.DataFrame],
+    ) -> list[tuple[np.ndarray, np.ndarray]]:
+        seed = self.seed + 1000
+        ids = train_rows.index.get_level_values(ID_COL)
+        score = score_rows.join(messages(score_rows, score_p1))
+        oof = np.empty((len(streams), len(train_rows)), dtype=np.float64)
+        score_sum = np.zeros((len(streams), len(score)), dtype=np.float64)
+        for k, (tr, va) in enumerate(self._folds(train, y, seed)):
+            held = ids.isin(train[va])
+            fit, valid = train_rows.loc[~held], train_rows.loc[held]
+            # Share one nested Pass-1 fit across families within each Pass-2 split.
+            fit_p1, valid_p1 = self._crossfit("lgb", fit, train[tr], y[tr], valid, self.seed, n_splits=4)
+            fit = fit.join(messages(fit, fit_p1))
+            scored = pd.concat([valid.join(messages(valid, valid_p1)), score])
+            for stream, (family, _) in enumerate(streams):
+                prediction = self._predict_partition(family, fit, train[tr], y[tr], scored, seed + k)
+                oof[stream, held] = prediction[:len(valid)]
+                score_sum[stream] += prediction[len(valid):]
+        return list(zip(oof, score_sum / self.n_inner_splits))
 
     def _predict_partition(
         self, family: str, pairs: pd.DataFrame, ids: pd.Index, labels: np.ndarray,

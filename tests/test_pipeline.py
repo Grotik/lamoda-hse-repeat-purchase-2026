@@ -16,7 +16,7 @@ from src.config import PipelinePaths
 from src.data import prepare_customer_orders
 from src.experiment import _ranking_fit_kwargs, _select_fold_features, run_experiment
 from src.features.infold import InFoldCatalogTransformer
-from src.features.infold_basket import InFoldBasketSequenceTransformer, _aggregate_basket_scores
+from src.features.infold_basket import InFoldBasketSequenceTransformer, _aggregate_basket_scores, _basket_lobo_messages
 from src.features.infold_pair import InFoldCategoryPairTransformer, _aggregate_scores, _loco_messages
 from src.features.registry import build_feature_matrix
 from src.metrics import ap_at_k, evaluate_predictions, top_k_tie_ratio
@@ -478,7 +478,7 @@ class TestCategorySequence(unittest.TestCase):
         pd.testing.assert_frame_equal(matrix, safe)
         pd.testing.assert_index_equal(matrix.columns, empty.columns)
         self.assertEqual(meta["audit"]["rows_dropped_future_leak"], 1)
-        self.assertEqual(matrix.shape, (6, 101))
+        self.assertEqual(matrix.shape, (6, 103))
         self.assertTrue(matrix.dtypes.eq(np.dtype("float32")).all())
         values = matrix.set_axis(targets["customer_id"])
         np.testing.assert_array_equal(values.loc[[1, 2], "ov_gmed_minus_14"], [-0.5, 0])
@@ -596,7 +596,29 @@ class TestCategorySequence(unittest.TestCase):
             "ov_b3_is1_last3_2_act": [0, 1, 0, 0, 0, 0, 0],
         }
         self.assertTrue(matrix.columns.is_unique)
-        pd.testing.assert_frame_equal(matrix.iloc[:, 82:], pd.DataFrame(expected, dtype=np.float32))
+        pd.testing.assert_frame_equal(matrix.iloc[:, 82:101], pd.DataFrame(expected, dtype=np.float32))
+
+    def test_exact_wave_gate_separates_four_and_five_order_histories(self) -> None:
+        histories = [
+            (14, [0, 1, 1, 1]), (14, [0, 1, 2, 2, 2]), (14, [0, 0, 0, 0]),
+            (14, [0, 1, 2]), (14, [0, 1]), (13, [0, 1, 1, 1]),
+        ]
+        targets = pd.DataFrame({"customer_id": range(len(histories)), "scoring_date": "2022-05-01"})
+        products = pd.DataFrame({
+            "product_id": [0, 1, 2], "category": ["CLOTHES", "FOOTWEAR", "ACCESSORIES"],
+            "brand": ["A", "B", "C"],
+        })
+        orders = pd.DataFrame([
+            (customer, customer * 10 + pos, pd.Timestamp("2022-04-17") - pd.Timedelta(days=gap * (len(cats) - pos - 1)), item)
+            for customer, (gap, cats) in enumerate(histories)
+            for pos, item in enumerate(cats)
+        ], columns=["customer_id", "order_id", "order_date", "product_id"]).assign(
+            paid_price=10.0, loyalty_percent=0.0, discount_percent=0.0,
+        )
+        matrix, _ = build_feature_matrix(targets, orders, products, ["cat_seq"])
+        self.assertEqual(matrix.columns[-2:].tolist(), ["ov_wave_on_exact", "ov_n4_multi_act"])
+        np.testing.assert_array_equal(matrix["ov_wave_on_exact"], [0, 1, 1, 1, 1, 0])
+        np.testing.assert_array_equal(matrix["ov_n4_multi_act"], [1, 0, 0, 0, 0, 0])
 
 
 class TestPricingCategory(unittest.TestCase):
@@ -965,11 +987,11 @@ class TestInFoldCategoryPair(unittest.TestCase):
             include_pass2=full, include_extra_families=full, n_estimators_override=4, cache_dir=cache_dir,
         )
 
-    def _basket_transformer(self, targets=None, orders=None, cache_dir=None):
+    def _basket_transformer(self, targets=None, orders=None, cache_dir=None, *, full=False):
         return InFoldBasketSequenceTransformer(
             self.targets if targets is None else targets,
             self.orders if orders is None else orders, self.products,
-            n_estimators_override=4, cache_dir=cache_dir,
+            n_estimators_override=4, cache_dir=cache_dir, include_pass2=full, include_extra_families=full,
         )
 
     def test_pair_cutoff_features_and_customer_grouped_inner_folds(self) -> None:
@@ -988,12 +1010,18 @@ class TestInFoldCategoryPair(unittest.TestCase):
             "c_first_ord_idx c_mean_pos_frac c_is_first_primary c_head_streak c_in_fh_cnt c_in_sh_cnt c_fh_share "
             "ov_eb3 ov_eb4 ov_fb0 ov_c0_eq_c3 ov_ncat_last3 ov_ncat_last4 ov_head_run ov_second_run "
             "ov_same_fh ov_same_half_diff ov_u_active ov_ncat_first2 ov_ncat_before_last3 ov_n_cats_ge2 "
-            "ov_last_cat_cnt ov_max_run_at_head ov_p_div_g ov_n5_2_2_act".split()
+            "ov_last_cat_cnt ov_max_run_at_head ov_p_div_g ov_n5_2_2_act c_cnt_first2 c_cnt_before_last3 "
+            "c_prim_rank c_is_dom_prim c_is_max_run_cat c_p_div_g c_prim_abs_p45 "
+            "ov_last3_eq3_act ov_b3_is1_last3_2_act ov_dom_cat_cnt ov_second_cat_cnt ov_min_cat_cnt "
+            "ov_n_cats_ge3 ov_max_run_dist_tail ov_abs_p45 ov_ncat_last2 ov_wave_on_exact ov_n4_multi_act".split()
         ))
-        self.assertEqual(table.shape[1], 113)
+        self.assertEqual(table.shape[1], 131)
         self.assertTrue(table.dtypes.eq(np.dtype("float32")).all())
         lean = ["ov_ncat_first2", "ov_ncat_before_last3", "ov_n_cats_ge2", "ov_last_cat_cnt",
-                "ov_max_run_at_head", "ov_p_div_g", "ov_n5_2_2_act"]
+                "ov_max_run_at_head", "ov_p_div_g", "ov_n5_2_2_act", "ov_last3_eq3_act",
+                "ov_b3_is1_last3_2_act", "ov_dom_cat_cnt", "ov_second_cat_cnt", "ov_min_cat_cnt",
+                "ov_n_cats_ge3", "ov_max_run_dist_tail", "ov_abs_p45", "ov_ncat_last2",
+                "ov_wave_on_exact", "ov_n4_multi_act"]
         seq, _ = build_feature_matrix(self.targets, self.orders, self.products, ["cat_seq"])
         pd.testing.assert_frame_equal(
             table[lean].droplevel("category"), seq[lean].set_axis(self.targets.customer_id)
@@ -1003,6 +1031,9 @@ class TestInFoldCategoryPair(unittest.TestCase):
             table.loc[(1, "CLOTHES"), ["cnt", "ucnt", "rec", "gmed", "ov_nord", "ov_ncat", "ov_rec", "cnt_share", "rec_diff"]],
             [2, 2, 14, 20, 3, 2, 14, 2 / 3, 0],
         )
+        added = ["c_cnt_first2", "c_cnt_before_last3", "c_prim_rank", "c_is_dom_prim", "c_is_max_run_cat", "c_p_div_g", "c_prim_abs_p45"]
+        np.testing.assert_allclose(table.loc[(1, "CLOTHES"), added], [1, 0, 1, 1, 1, 0.3, 39])
+        np.testing.assert_allclose(table.loc[(1, "FOOTWEAR"), added], [1, 0, 2, 0, 0, np.nan, np.nan])
         train, labels, valid, test = self._split()
         with patch.object(transformer, "_predict_partition", wraps=transformer._predict_partition) as fit:
             features = transformer.build_fold(train, labels, valid, test)
@@ -1054,9 +1085,27 @@ class TestInFoldCategoryPair(unittest.TestCase):
             cached.build_fold(train, labels, valid.iloc[::-1], test)
             self.assertEqual(len(list(Path(tmp).glob("*.parquet"))), 3)
 
+    def test_pair_primary_ranks_tie_and_ignore_secondary_categories(self) -> None:
+        self.products.loc[2] = [2, "HOME", "C", "OTHER"]
+        row = self.orders.iloc[:1]
+        orders = pd.concat([
+            row, row.assign(order_id=1, product_id=1, order_date=row.order_date - pd.Timedelta(days=20)),
+            row.assign(order_id=2, product_id=0, order_date=row.order_date - pd.Timedelta(days=40)),
+            row.assign(order_id=3, product_id=0, order_date=row.order_date - pd.Timedelta(days=60)),
+            row.assign(product_id=1), row.assign(product_id=1), row.assign(product_id=2),
+        ], ignore_index=True)
+        table = self._transformer(orders=orders).pair_table.loc[0]
+        selected = ["c_cnt_first2", "c_cnt_before_last3", "c_prim_rank", "c_is_dom_prim", "c_is_max_run_cat"]
+        np.testing.assert_array_equal(table.loc[["CLOTHES", "FOOTWEAR", "HOME"], selected], [
+            [2, 1, 1, 1, 0], [0, 0, 1, 1, 1], [0, 0, 99, 0, 0],
+        ])
+
     def test_loco_excludes_recipient_and_preserves_singletons(self) -> None:
         pairs = pd.DataFrame(
-            {"cnt": [1, 4, 2, 1], "rec": [30, 25, 14, 14], "ni_sum": [1, 6, 7, 1]},
+            {
+                "cnt": [1, 4, 2, 1], "rec": [30, 25, 14, 14], "ni_sum": [1, 6, 7, 1],
+                "is_last_primary": [0, 0, 1, 1], "c_is_dom_prim": [1, 1, 0, 1],
+            },
             index=pd.MultiIndex.from_tuples(
                 [(1, "ACCESSORIES"), (1, "CLOTHES"), (1, "FOOTWEAR"), (2, "CLOTHES")],
                 names=["customer_id", "category"],
@@ -1067,7 +1116,7 @@ class TestInFoldCategoryPair(unittest.TestCase):
         for i in range(3):
             others = np.delete(scores[:3], i)
             np.testing.assert_allclose(
-                messages.iloc[i],
+                messages.iloc[i, :5],
                 [others.min(), others.max(), others.mean(), logit(others).mean(), logit(others).sum()],
             )
             changed = scores.copy()
@@ -1075,6 +1124,8 @@ class TestInFoldCategoryPair(unittest.TestCase):
             np.testing.assert_allclose(_loco_messages(pairs, changed).iloc[i], messages.iloc[i], atol=1e-7)
         self.assertTrue(messages.iloc[3, :4].isna().all())
         self.assertEqual(messages.iloc[3]["msg_other_z_sum"], 0)
+        np.testing.assert_allclose(messages["msg_last_cat_p"], [0.8, 0.8, np.nan, np.nan])
+        np.testing.assert_allclose(messages["msg_dom_cat_p"], [np.nan, np.nan, 0.1, np.nan])
         aggregated = _aggregate_scores(pairs, scores, extended=True).loc[1]
         np.testing.assert_allclose(
             aggregated[["pair_p_wmean_cnt", "pair_p_wmean_it", "pair_diff_rec_min", "pair_diff_dom_min", "pair_p_cl"]],
@@ -1156,9 +1207,13 @@ class TestInFoldCategoryPair(unittest.TestCase):
             "ord_idx rev_idx pos_frac is_first is_last dbs gap next_gap gap_to_gmed next_gap_to_gmed "
             "gap_eq_gmed same_prev same_next same_prev2 same_as_last same_as_first run_len n_cats n_items "
             "spend spend_to_aov disc loy cat_code pcnt c_prim_rec c_prim_gmed c_prim_pmed c_prim_in_z15 "
-            "c_prim_in_core c_prim_in_deadlag ov_nord ov_rec ov_gmed ov_pmed ov_active ov_ncat"
+            "c_prim_in_core c_prim_in_deadlag ov_nord ov_rec ov_gmed ov_pmed ov_active ov_ncat "
+            "ov_streak ov_sw_rate ov_c0_eq_c1 ov_c1_eq_c2 ov_c2_eq_c3 ov_eb3 ov_fb0 ov_ncat_last3 "
+            "ov_ncat_first2 ov_ncat_before_last3 ov_n_cats_ge2 ov_last_cat_cnt ov_max_run_at_head "
+            "ov_p_div_g ov_abs_p45 ov_n5_2_2_act ov_last3_eq3_act ov_b3_is1_last3_2_act ov_wave_on_exact"
         ).split()
         self.assertEqual(list(table.columns), expected_inputs)
+        self.assertEqual(table.shape[1], 56)
         self.assertTrue(table.dtypes.eq(np.dtype("float32")).all())
         kept = table.loc[0]
         np.testing.assert_array_equal(kept.index, [0, 1, *range(6, 18)])
@@ -1187,13 +1242,32 @@ class TestInFoldCategoryPair(unittest.TestCase):
         late = self.orders.iloc[[0, 24, 30]].assign(product_id=1, paid_price=8000.0)
         late["order_date"] += pd.Timedelta(days=1)
         late["order_id"] += 1000
-        changed = self._basket_transformer(altered, pd.concat([self.orders, late], ignore_index=True))
+        changed = self._basket_transformer(altered, pd.concat([self.orders, late], ignore_index=True), full=True)
         with tempfile.TemporaryDirectory() as tmp:
             cache_dir = Path(tmp)
-            transformer = self._basket_transformer(cache_dir=cache_dir)
-            with patch.object(transformer, "_predict_inner", wraps=transformer._predict_inner) as fit:
+            transformer = self._basket_transformer(cache_dir=cache_dir, full=True)
+            with (
+                patch.object(transformer, "_predict_inner", wraps=transformer._predict_inner) as fit,
+                patch.object(transformer, "_crossfit", wraps=transformer._crossfit) as crossfit,
+                patch.object(transformer, "_predict_partition", wraps=transformer._predict_partition) as partitions,
+            ):
                 original = transformer.build_fold(train, labels, valid, test)
-            self.assertEqual(fit.call_count, 5)
+            self.assertEqual(fit.call_count, 40)
+            self.assertEqual(crossfit.call_count, 6)
+            for call, (tr, va) in zip(
+                crossfit.call_args_list[1:], StratifiedKFold(5, shuffle=True, random_state=1042).split(train, labels),
+            ):
+                family, _, allowed, fitted_labels, held_rows, _ = call.args
+                self.assertEqual((family, call.kwargs["n_splits"]), ("lgb", 4))
+                self.assertEqual(set(allowed), set(train.iloc[tr]))
+                np.testing.assert_array_equal(fitted_labels, labels[tr])
+                self.assertEqual(set(held_rows.index.get_level_values("customer_id")), set(train.iloc[va]))
+            for seed in range(1042, 1047):
+                shared = [call.args for call in partitions.call_args_list if call.args[-1] == seed]
+                self.assertEqual([call[0] for call in shared], ["lgb", "cat", "xgb"])
+                for call in shared[1:]:
+                    self.assertIs(call[1], shared[0][1])
+                    self.assertIs(call[4], shared[0][4])
             for call in fit.call_args_list:
                 _, fitting, _, stopping, _, scored, _, _ = call.args
                 fit_ids = set(fitting.index.get_level_values("customer_id"))
@@ -1206,15 +1280,44 @@ class TestInFoldCategoryPair(unittest.TestCase):
             pd.testing.assert_frame_equal(transformer.basket_table, changed.basket_table)
             recomputed = changed.build_fold(train, labels, valid, test)
             for index, before, after in zip((train, valid, test), original, recomputed):
-                self.assertEqual(before.shape, (len(index), 17))
+                self.assertEqual(before.shape, (len(index), 54))
                 pd.testing.assert_index_equal(before.index, pd.Index(index))
                 self.assertTrue(before.dtypes.eq(np.dtype("float32")).all())
+                prefixes = ("ord_", "mp_ord_", "mpc_ord_", "mpx_ord_")
+                self.assertEqual([sum(c.startswith(prefix) for c in before) for prefix in prefixes], [17, 17, 10, 10])
                 pd.testing.assert_frame_equal(before, after)
-            cached = self._basket_transformer(cache_dir=cache_dir)
+            cached = self._basket_transformer(cache_dir=cache_dir, full=True)
             with patch.object(cached, "_predict_inner", side_effect=AssertionError("Should use disk cache")):
                 for before, restored in zip(original, cached.build_fold(train, labels, valid, test)):
                     pd.testing.assert_frame_equal(before, restored)
             self.assertEqual(len(list(cache_dir.glob("*.parquet"))), 1)
+
+    def test_basket_lobo_is_bidirectional_and_masks_self_and_gaps(self) -> None:
+        rows = pd.DataFrame(
+            {"is_first": [0, 1, 1, 0, 0], "is_last": [0, 1, 0, 0, 1]},
+            index=pd.MultiIndex.from_tuples(
+                [(1, 2), (2, 0), (1, 0), (1, 1), (1, 7)], names=["customer_id", "ord_idx"],
+            ),
+        )
+        scores = np.array([0.6, 0.9, 0.2, 0.4, 0.8])
+        messages = _basket_lobo_messages(rows, scores)
+        self.assertEqual(messages.shape, (5, 8))
+        self.assertTrue(messages.dtypes.eq(np.dtype("float32")).all())
+        np.testing.assert_allclose(messages.iloc[:, 4:], [
+            [0.4, np.nan, 0.2, 0.8],
+            [np.nan, np.nan, np.nan, np.nan],
+            [np.nan, 0.4, np.nan, 0.8],
+            [0.2, 0.6, 0.2, 0.8],
+            [np.nan, np.nan, 0.2, np.nan],
+        ])
+        self.assertTrue(messages.loc[(2, 0)].isna().all())
+        first_customer = rows.index.get_level_values("customer_id") == 1
+        for i in (0, 2, 3, 4):
+            others = scores[first_customer & (np.arange(len(scores)) != i)]
+            np.testing.assert_allclose(messages.iloc[i, :4], [others.min(), others.max(), others.mean(), logit(others).mean()], atol=1e-7)
+            changed = scores.copy()
+            changed[i] = 0.3
+            np.testing.assert_allclose(_basket_lobo_messages(rows, changed).iloc[i], messages.iloc[i], atol=1e-7)
 
     def test_fold_smoke_cv_chains_pair_and_basket_and_checks_march(self) -> None:
         train, test = self.targets.iloc[:30], self.targets.iloc[30:].reset_index(drop=True)
