@@ -139,6 +139,18 @@ def _ranking_fit_kwargs(
     return {"scoring_dates": dates.iloc[tr_idx], "val_scoring_dates": dates.iloc[va_idx]}
 
 
+def _sample_weight_fit_kwargs(X_tr: pd.DataFrame, alpha: float | None) -> dict[str, np.ndarray]:
+    if alpha is None:
+        return {}
+    if "mp_pair_p_mean" not in X_tr.columns:
+        raise ValueError("sample_weight_power requires mp_pair_p_mean in the training fold.")
+    p = X_tr["mp_pair_p_mean"].fillna(0.34).to_numpy(dtype=np.float64)
+    base = 0.20 + np.clip(p, 0.01, 0.99)
+    # Scaling the base by its maximum cancels in normalization and avoids overflow.
+    weight = (base / base.max()) ** alpha
+    return {"sample_weight": weight / weight.mean()}
+
+
 def run_experiment(
     run_id: str,
     train_df: pd.DataFrame,
@@ -162,12 +174,18 @@ def run_experiment(
     infold_basket: InFoldBasketSequenceTransformer | None = None,
     select_top_k: int | None = None,
     drop_zero_gain: bool = False,
+    sample_weight_power: float | None = None,
 ) -> ExperimentResult:
     """Run 5-fold stratified cohort CV + temporal holdout, save OOF/preds, and log."""
     if select_top_k is not None and select_top_k < 1:
         raise ValueError("select_top_k must be positive.")
     if drop_zero_gain and select_top_k is not None:
         raise ValueError("drop_zero_gain and select_top_k are mutually exclusive.")
+    if sample_weight_power is not None:
+        if not np.isfinite(sample_weight_power) or sample_weight_power <= 0:
+            raise ValueError("sample_weight_power must be finite and positive.")
+        if model_name not in {"lightgbm", "catboost", "xgboost"}:
+            raise ValueError("sample_weight_power requires lightgbm, catboost, or xgboost.")
     select_features = drop_zero_gain or select_top_k is not None
     paths.ensure_output_dirs()
 
@@ -211,6 +229,7 @@ def run_experiment(
                 X_tr = _with_fold_features(X_tr, added_tr)
                 X_va = _with_fold_features(X_va, added_va)
                 X_fold_test = _with_fold_features(X_fold_test, added_test)
+            weight_kwargs = _sample_weight_fit_kwargs(X_tr, sample_weight_power)
             if select_features:
                 if fold_idx not in selected_columns:
                     selected_columns[fold_idx] = _select_fold_features(
@@ -226,6 +245,7 @@ def run_experiment(
                 X_val=X_va,
                 y_val=y_train[va_idx],
                 cat_cols=cat_cols,
+                **weight_kwargs,
                 **_ranking_fit_kwargs(model_name, dates_train, tr_idx, va_idx),
             )
             oof_preds[va_idx] += model.predict_proba(X_va) / len(seed_list)
@@ -251,6 +271,7 @@ def run_experiment(
             )
             X_tr = _with_fold_features(X_tr, added_tr)
             X_va = _with_fold_features(X_va, added_va)
+        weight_kwargs = _sample_weight_fit_kwargs(X_tr, sample_weight_power)
         if select_features:
             columns = _select_fold_features(X_tr, y_train[tr_t_idx], cat_cols, select_top_k, seed_list[0])
             X_tr, X_va = X_tr[columns], X_va[columns]
@@ -262,6 +283,7 @@ def run_experiment(
                 X_val=X_va,
                 y_val=y_train[va_t_idx],
                 cat_cols=cat_cols,
+                **weight_kwargs,
                 **_ranking_fit_kwargs(model_name, dates_train, tr_t_idx, va_t_idx),
             )
             t_preds += t_model.predict_proba(X_va) / len(seed_list)
@@ -286,6 +308,7 @@ def run_experiment(
     if drop_zero_gain:
         n_features = sum(map(len, selected_columns.values())) / len(selected_columns)
         selection_note = "drop_zero_gain=True"
+    weight_note = f"sample_weight_power={sample_weight_power}" if sample_weight_power is not None else ""
     log_row = {
         "timestamp": datetime.now().isoformat(timespec="seconds"),
         "run_id": run_id,
@@ -311,7 +334,7 @@ def run_experiment(
         "pr_auc": round(cv_metrics["pr_auc"], 6),
         "logloss": round(cv_metrics["logloss"], 6) if "logloss" in cv_metrics else "",
         "top20_tie_ratio": round(cv_metrics["top20_tie_ratio"], 6),
-        "notes": ", ".join(filter(None, (notes, selection_note))),
+        "notes": ", ".join(filter(None, (notes, selection_note, weight_note))),
     }
     append_experiment_log(log_row, paths.experiments_dir / "log.csv")
 

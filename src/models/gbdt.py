@@ -107,6 +107,7 @@ class LightGBMModel(BaseModel):
         X_val: pd.DataFrame | None = None,
         y_val: np.ndarray | None = None,
         cat_cols: list[str] | None = None,
+        sample_weight: np.ndarray | None = None,
     ) -> "LightGBMModel":
         try:
             import lightgbm as lgb
@@ -145,6 +146,7 @@ class LightGBMModel(BaseModel):
             # Early stop on smooth binary_logloss (first_metric_only=True) to avoid
             # single-fold AP@20% early-stopping noise (+/-0.003 fold variance).
             fit_kwargs: dict[str, Any] = {
+                "sample_weight": sample_weight,
                 "callbacks": [
                     lgb.early_stopping(
                         early_stopping_rounds,
@@ -158,7 +160,7 @@ class LightGBMModel(BaseModel):
             except TypeError:
                 self.model.fit(X_tr, y_train, eval_set=[(X_va, y_val)], **fit_kwargs)
         else:
-            self.model.fit(X_tr, y_train)
+            self.model.fit(X_tr, y_train, sample_weight=sample_weight)
         return self
 
     def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
@@ -406,9 +408,10 @@ class CatBoostModel(BaseModel):
         X_val: pd.DataFrame | None = None,
         y_val: np.ndarray | None = None,
         cat_cols: list[str] | None = None,
+        sample_weight: np.ndarray | None = None,
     ) -> "CatBoostModel":
         try:
-            from catboost import CatBoostClassifier
+            from catboost import CatBoostClassifier, Pool
         except ImportError as exc:
             raise ImportError(
                 "CatBoost is not installed. Run `pip install catboost`."
@@ -430,19 +433,18 @@ class CatBoostModel(BaseModel):
         defaults.update(self.params)
 
         X_tr = self._prepare_features(X_train)
+        train_pool = Pool(X_tr, y_train, cat_features=self._cat_cols or None, weight=sample_weight)
 
         self.model = CatBoostClassifier(**defaults)
         if X_val is not None and y_val is not None:
             X_va = self._prepare_features(X_val)
             self.model.fit(
-                X_tr,
-                y_train,
-                cat_features=self._cat_cols or None,
-                eval_set=(X_va, y_val),
+                train_pool,
+                eval_set=Pool(X_va, y_val, cat_features=self._cat_cols or None),
                 use_best_model=True,
             )
         else:
-            self.model.fit(X_tr, y_train, cat_features=self._cat_cols or None)
+            self.model.fit(train_pool)
         return self
 
     def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
@@ -555,6 +557,7 @@ class XGBoostModel(BaseModel):
         X_val: pd.DataFrame | None = None,
         y_val: np.ndarray | None = None,
         cat_cols: list[str] | None = None,
+        sample_weight: np.ndarray | None = None,
     ) -> "XGBoostModel":
         try:
             import xgboost as xgb
@@ -588,11 +591,11 @@ class XGBoostModel(BaseModel):
         self.model = xgb.XGBClassifier(**defaults)
         if X_val is not None and y_val is not None:
             X_va = _apply_categorical_dtypes(X_val, self._cat_dtypes)
-            self.model.fit(X_tr, y_train, eval_set=[(X_va, y_val)], verbose=False)
+            self.model.fit(X_tr, y_train, sample_weight=sample_weight, eval_set=[(X_va, y_val)], verbose=False)
         else:
             # Remove early_stopping_rounds if no eval_set
             self.model.set_params(early_stopping_rounds=None)
-            self.model.fit(X_tr, y_train, verbose=False)
+            self.model.fit(X_tr, y_train, sample_weight=sample_weight, verbose=False)
         return self
 
     def predict_proba(self, X: pd.DataFrame) -> np.ndarray:

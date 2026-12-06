@@ -320,6 +320,56 @@ class TestTempoCycles(unittest.TestCase):
                     self.assertIn("p_med", matrix)
 
 
+class TestVipChurn(unittest.TestCase):
+    def test_feature_formulas_empty_history_and_cutoff(self) -> None:
+        scoring = pd.Timestamp("2022-04-01")
+        targets = pd.DataFrame({"customer_id": [1, 2, 3], "scoring_date": scoring})
+        products = pd.DataFrame({"product_id": [1, 2]})
+        cutoff = scoring - pd.Timedelta(days=14)
+        orders = pd.DataFrame({
+            "customer_id": 1, "order_id": range(7), "product_id": 1,
+            "order_date": cutoff - pd.to_timedelta([170, 160, 140, 110, 70, 20, 5], unit="D"),
+            "paid_price": [10, 20, 30, 40, 50, 60, 35],
+            "loyalty_percent": [4, 5, 6, 7, 10, 9, 3],
+            "discount_percent": [10, 20, 30, 40, 50, 60, 70],
+        })
+        orders = pd.concat([
+            orders, orders.iloc[[-1]].assign(product_id=2),
+            orders.iloc[[0]].assign(customer_id=2, order_date=cutoff),
+        ], ignore_index=True)
+
+        X, _ = build_feature_matrix(targets, orders, products, ["vip_churn"])
+        expected = {
+            "vip_g_accel_3": 2, "vip_g_accel_3_diff": 20, "vip_g_mean_accel_3": 1.75,
+            "vip_g_accel_5": 3, "vip_g_last_div_prev": 15 / 50, "vip_g_last_div_gmed": 15 / 25,
+            "vip_g_last2_div_gmed": 32.5 / 25, "vip_rec_div_glast": 5 / 15,
+            "vip_rec_div_gmax": 5 / 50, "vip_rec_minus_gmax": -45, "vip_rec_div_gq75": 5 / 37.5,
+            "vip_rec_div_glast3": 5 / 40, "vip_rec_minus_glast3": -35, "vip_gap_slope5": 1,
+            "vip_frac_gap_inc": 4 / 5, "vip_days_since_max_gap": 20,
+            "vip_bgnbd_tx_div_T": 165 / 170, "vip_bgnbd_palive": (165 / 170) ** 6,
+            "vip_exp_haz_med": np.exp(-5 / 25), "vip_exp_haz_last3": np.exp(-5 / 40),
+            "vip_ord_accel_30": np.nan, "vip_ord_accel_60": 1, "vip_ord_accel_90": 3 / 4,
+            "vip_spend_accel_90": 180 / 100, "vip_last_spend_ratio": 1.75, "vip_last_items_ratio": 1.75,
+            "vip_loy_drop": -7, "vip_disc_delta": 30, "vip_gmed_lt7": 0, "vip_gmed_lt14_x_accel3": 0,
+        }
+        self.assertEqual(list(X.columns), list(expected))
+        self.assertEqual(X.shape, (3, 30))
+        self.assertTrue(X.dtypes.eq(np.dtype("float32")).all())
+        np.testing.assert_allclose(X.iloc[0], list(expected.values()), rtol=1e-6)
+        self.assertTrue(X.loc[[1, 2], ["vip_g_accel_3", "vip_gap_slope5", "vip_bgnbd_palive"]].isna().all().all())
+        self.assertEqual(X.loc[1, "vip_last_spend_ratio"], 1)
+
+        after_cutoff = orders.iloc[[0]].assign(order_date=cutoff + pd.Timedelta(days=1), order_id=99)
+        changed, meta = build_feature_matrix(
+            targets, pd.concat([after_cutoff, orders], ignore_index=True), products, ["vip_churn"],
+        )
+        self.assertEqual(meta["audit"]["rows_dropped_future_leak"], 1)
+        pd.testing.assert_frame_equal(X, changed)
+        empty, _ = build_feature_matrix(targets, orders.iloc[:0], products, ["vip_churn"])
+        self.assertEqual(empty.shape, X.shape)
+        pd.testing.assert_series_equal(empty.dtypes, X.dtypes)
+
+
 class TestCategoryCycles(unittest.TestCase):
     def setUp(self) -> None:
         self.targets = pd.DataFrame(
@@ -1135,6 +1185,7 @@ class TestInFoldCategoryPair(unittest.TestCase):
     def test_all_streams_exclude_outer_labels_and_post_cutoff_orders(self) -> None:
         train, labels, valid, test = self._split()
         transformer = self._transformer(full=True)
+        self.assertFalse(transformer.customer_weighted)
         with self.assertRaisesRegex(ValueError, "disjoint"):
             transformer.build_fold(train, labels, train.iloc[:2])
         pass1_outputs = []
@@ -1156,6 +1207,7 @@ class TestInFoldCategoryPair(unittest.TestCase):
         self.assertEqual(models.call_count, 50)
         self.assertEqual({call.args[0] for call in models.call_args_list}, {"lgb", "xgb", "cat"})
         for call in models.call_args_list:
+            self.assertIsNone(call.kwargs["sample_weight"])
             _, fitting, _, stopping, _, scored, _, _ = call.args
             fit_ids = set(fitting.index.get_level_values("customer_id"))
             stop_ids = set(stopping.index.get_level_values("customer_id"))
@@ -1246,6 +1298,8 @@ class TestInFoldCategoryPair(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cache_dir = Path(tmp)
             transformer = self._basket_transformer(cache_dir=cache_dir, full=True)
+            self.assertTrue(transformer.customer_weighted)
+            self.assertEqual(transformer._cache_config[1], "v3")
             with (
                 patch.object(transformer, "_predict_inner", wraps=transformer._predict_inner) as fit,
                 patch.object(transformer, "_crossfit", wraps=transformer._crossfit) as crossfit,
@@ -1268,6 +1322,7 @@ class TestInFoldCategoryPair(unittest.TestCase):
                 for call in shared[1:]:
                     self.assertIs(call[1], shared[0][1])
                     self.assertIs(call[4], shared[0][4])
+            unequal_row_counts = False
             for call in fit.call_args_list:
                 _, fitting, _, stopping, _, scored, _, _ = call.args
                 fit_ids = set(fitting.index.get_level_values("customer_id"))
@@ -1277,6 +1332,12 @@ class TestInFoldCategoryPair(unittest.TestCase):
                 self.assertFalse(fit_ids & stop_ids)
                 self.assertFalse((fit_ids | stop_ids) & score_ids)
                 self.assertTrue((fit_ids | stop_ids).issubset(train))
+                weights = pd.Series(call.kwargs["sample_weight"], index=fitting.index)
+                totals = weights.groupby(level="customer_id").sum()
+                self.assertAlmostEqual(weights.mean(), 1.0)
+                np.testing.assert_allclose(totals, len(weights) / len(fit_ids))
+                unequal_row_counts |= weights.nunique() > 1
+            self.assertTrue(unequal_row_counts)
             pd.testing.assert_frame_equal(transformer.basket_table, changed.basket_table)
             recomputed = changed.build_fold(train, labels, valid, test)
             for index, before, after in zip((train, valid, test), original, recomputed):
@@ -1586,6 +1647,99 @@ class TestFoldFeatureSelection(unittest.TestCase):
             mutated = run(changed, Path(tmp) / "mutated")
         self.assertEqual(original[:3], [["signal", "brand"], ["signal", "history", "brand"], ["signal", "brand"]])
         self.assertEqual(original[5:], mutated[5:])
+
+
+class TestSampleWeightPower(unittest.TestCase):
+    def test_classifier_wrappers_send_weights_only_to_training(self) -> None:
+        from catboost import CatBoostClassifier
+        from lightgbm import LGBMClassifier
+        from xgboost import XGBClassifier
+
+        X = pd.DataFrame({"signal": np.arange(48) % 2, "brand": ["a", "b", "c"] * 16})
+        y = X["signal"].to_numpy()
+        weight = np.linspace(0.5, 1.5, 36)
+        settings = (
+            ("lightgbm", LGBMClassifier, {"n_estimators": 4, "min_child_samples": 2, "n_jobs": 1}),
+            ("catboost", CatBoostClassifier, {"iterations": 4, "thread_count": 1, "allow_writing_files": False}),
+            ("xgboost", XGBClassifier, {"n_estimators": 4, "min_child_weight": 1, "n_jobs": 1}),
+        )
+        for name, backend, params in settings:
+            with self.subTest(model=name):
+                model = create_model(name, params)
+                with patch.object(backend, "fit", autospec=True, side_effect=backend.fit) as fit:
+                    model.fit(X.iloc[:36], y[:36], X.iloc[36:], y[36:], ["brand"], sample_weight=weight)
+                _, fitting, *_ = fit.call_args.args
+                kwargs = fit.call_args.kwargs
+                if name == "catboost":
+                    np.testing.assert_allclose(fitting.get_weight(), weight, rtol=1e-6)
+                    np.testing.assert_array_equal(kwargs["eval_set"].get_weight(), np.ones(12))
+                else:
+                    np.testing.assert_array_equal(kwargs["sample_weight"], weight)
+                    self.assertNotIn("eval_sample_weight", kwargs)
+                    self.assertNotIn("sample_weight_eval_set", kwargs)
+                self.assertTrue(np.isfinite(model.predict_proba(X.iloc[36:])).all())
+
+    def test_cv_and_temporal_weights_are_independent_of_validation_labels(self) -> None:
+        dates = np.repeat(["2022-01-01", "2022-02-01", "2022-03-01"], 8)
+        train = pd.DataFrame({
+            "customer_id": np.arange(len(dates)), "scoring_date": dates, "target": np.arange(len(dates)) % 2,
+        })
+        test = pd.DataFrame({"customer_id": [24, 25], "scoring_date": "2022-04-01"})
+        sample_sub = test[["customer_id"]].assign(score=0.5)
+        X = pd.DataFrame({"base": np.arange(len(dates))})
+        X_test = pd.DataFrame({"base": test.customer_id})
+        pair_score = pd.Series(np.tile([np.nan, -0.5, 0.1, 0.8, 1.2], 6))
+        folds = [(np.flatnonzero(dates != date), np.flatnonzero(dates == date)) for date in np.unique(dates)]
+
+        def fold_features(train_ids, labels, *score_ids):
+            return (pair_score.loc[train_ids].to_frame("mp_pair_p_mean"), *(
+                # Extreme validation/test scores should not affect the mean-one scaling.
+                pd.DataFrame({"mp_pair_p_mean": 1.0}, index=ids) for ids in score_ids
+            ))
+
+        def run(frame, root):
+            paths = PipelinePaths(
+                data_dir=root, cache_dir=root / "cache", experiments_dir=root / "experiments",
+                oof_dir=root / "oof", preds_dir=root / "preds", submissions_dir=root / "submissions",
+            )
+            with (
+                patch("src.experiment.make_stratified_cohort_folds", return_value=folds),
+                patch("src.experiment.create_model") as factory,
+                patch("src.experiment._select_fold_features", return_value=["base"]),
+            ):
+                model = factory.return_value
+                model.predict_proba.side_effect = lambda features: np.full(len(features), 0.5)
+                model.get_feature_importance.return_value = None
+                with patch("src.experiment.InFoldCategoryPairTransformer") as pair:
+                    pair.return_value.build_fold.side_effect = fold_features
+                    run_experiment(
+                        "power", frame, test, sample_sub, X, X_test, n_splits=3, paths=paths, seeds=[42, 1024],
+                        sample_weight_power=1.25, select_top_k=1, infold_pair=pair.return_value,
+                    )
+
+                with self.assertRaisesRegex(ValueError, "mp_pair_p_mean"):
+                    run_experiment("missing", frame, test, sample_sub, X, X_test, paths=paths, sample_weight_power=1)
+                with self.assertRaisesRegex(ValueError, "finite and positive"):
+                    run_experiment("invalid", frame, test, sample_sub, X, X_test, paths=paths, sample_weight_power=0)
+
+            calls = model.fit.call_args_list
+            self.assertEqual(len(calls), 8)
+            for call, tr in zip(calls, [idx for idx, _ in folds] * 2 + [folds[2][0]] * 2):
+                expected = (0.20 + pair_score.loc[tr].fillna(0.34).clip(0.01, 0.99).to_numpy()) ** 1.25
+                self.assertEqual(list(call.args[0]), ["base"])
+                np.testing.assert_array_equal(call.args[0].index, tr)
+                np.testing.assert_allclose(call.kwargs["sample_weight"], expected / expected.mean())
+            self.assertIn("sample_weight_power=1.25", pd.read_csv(paths.experiments_dir / "log.csv").iloc[0].notes)
+            return calls
+
+        changed = train.copy()
+        changed.loc[folds[2][1], "target"] = 1 - changed.loc[folds[2][1], "target"]
+        with tempfile.TemporaryDirectory() as tmp:
+            original = run(train, Path(tmp) / "original")
+            mutated = run(changed, Path(tmp) / "mutated")
+        for i in (2, 5, 6, 7):
+            self.assertFalse(np.array_equal(original[i].kwargs["y_val"], mutated[i].kwargs["y_val"]))
+            np.testing.assert_array_equal(original[i].kwargs["sample_weight"], mutated[i].kwargs["sample_weight"])
 
 
 class TestMLPAndTopReranker(unittest.TestCase):

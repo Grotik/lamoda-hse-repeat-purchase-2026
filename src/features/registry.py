@@ -26,6 +26,7 @@ from src.features.rfm import RFMFeatureBlock
 from src.features.sessions_rhythm import SessionsCoreFeatureBlock, SessionsRhythmFeatureBlock
 from src.features.tempo_cycles import TempoCyclesFeatureBlock
 from src.features.temporal import TemporalRhythmFeatureBlock
+from src.features.vip_churn import VipChurnFeatureBlock
 
 
 FEATURE_REGISTRY: dict[str, FeatureBlock] = {
@@ -42,6 +43,7 @@ FEATURE_REGISTRY: dict[str, FeatureBlock] = {
     "tempo_cycles": TempoCyclesFeatureBlock(),
     "cat_cycles": CategoryCyclesFeatureBlock(),
     "cat_seq": CategorySequenceFeatureBlock(),
+    "vip_churn": VipChurnFeatureBlock(),
 }
 
 FORBIDDEN_FEATURE_COLS = {ID_COL, DATE_COL, TARGET_COL, "cutoff_date", "order_date"}

@@ -55,6 +55,7 @@ class _CustomerGroupedTreeFeatures:
     def __init__(
         self, rows: pd.DataFrame, *, n_inner_splits: int, seed: int, cache_dir: Path | None,
         cache_version: str, n_estimators_override: int | None, cache_options: tuple = (),
+        customer_weighted: bool = False,
     ) -> None:
         self._rows = rows
         self._ids = rows.index.get_level_values(ID_COL)
@@ -62,8 +63,12 @@ class _CustomerGroupedTreeFeatures:
         self.seed = seed
         self.cache_dir = cache_dir
         self.n_estimators_override = n_estimators_override
+        self.customer_weighted = customer_weighted
         if cache_dir is not None:
             digest = pd.util.hash_pandas_object(rows, index=True).to_numpy().tobytes()
+            if customer_weighted:
+                # Preserve the cache key for existing unweighted transformers.
+                cache_options = (*cache_options, "customer_weighted")
             self._cache_config = (
                 type(self).__name__, cache_version, tuple(rows.columns), hashlib.sha256(digest).hexdigest(),
                 seed, n_inner_splits, n_estimators_override, cache_options,
@@ -170,14 +175,22 @@ class _CustomerGroupedTreeFeatures:
             _, stop = next(split.split(ids, labels))
             fitting[stop] = False
         fit_rows = fitting[positions]
+        X_fit = pairs.loc[fit_rows]
+        sample_weight = None
+        if self.customer_weighted and len(X_fit):
+            counts = X_fit.groupby(level=ID_COL, sort=False).transform("size")
+            sample_weight = 1.0 / counts.to_numpy(dtype=np.float64)
+            sample_weight /= sample_weight.mean()
         return self._predict_inner(
-            family, pairs.loc[fit_rows], labels[positions[fit_rows]],
+            family, X_fit, labels[positions[fit_rows]],
             pairs.loc[~fit_rows], labels[positions[~fit_rows]], predict, seed, float(labels.mean()),
+            sample_weight=sample_weight,
         )
 
     def _predict_inner(
         self, family: str, X_train: pd.DataFrame, y_train: np.ndarray,
         X_stop: pd.DataFrame, y_stop: np.ndarray, X_score: pd.DataFrame, seed: int, prior: float,
+        *, sample_weight: np.ndarray | None = None,
     ) -> np.ndarray:
         if not len(X_score):
             return np.empty(0)
@@ -207,7 +220,7 @@ class _CustomerGroupedTreeFeatures:
             )
             fit_options = {"eval_set": [(X_stop, y_stop)], "verbose": False} if stop else {}
         else:
-            from catboost import CatBoostClassifier
+            from catboost import CatBoostClassifier, Pool
 
             model = CatBoostClassifier(
                 depth=6, iterations=self.n_estimators_override or 2000, learning_rate=0.05,
@@ -215,5 +228,10 @@ class _CustomerGroupedTreeFeatures:
                 allow_writing_files=False, verbose=False, random_seed=seed,
             )
             fit_options = {"eval_set": (X_stop, y_stop), "use_best_model": True} if stop else {}
+            if sample_weight is not None:
+                model.fit(Pool(X_train, y_train, weight=sample_weight), **fit_options)
+                return model.predict_proba(X_score)[:, 1].astype(np.float64)
+        if sample_weight is not None:
+            fit_options["sample_weight"] = sample_weight
         model.fit(X_train, y_train, **fit_options)
         return model.predict_proba(X_score)[:, 1].astype(np.float64)

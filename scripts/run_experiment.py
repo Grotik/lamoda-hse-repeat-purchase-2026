@@ -83,6 +83,10 @@ def parse_args() -> argparse.Namespace:
         help="Keep positive-gain features and all native categories using training rows in each fold.",
     )
     parser.add_argument(
+        "--sample-weight-power", type=float, metavar="ALPHA",
+        help="Weight training rows by (0.20 + clipped fold-local pair score) to this positive power.",
+    )
+    parser.add_argument(
         "--submit",
         action="store_true",
         help="Generate and validate submission CSV in submissions/<name>.csv.",
@@ -172,6 +176,7 @@ def main() -> None:
         infold_basket=infold_basket,
         select_top_k=args.select_top_k,
         drop_zero_gain=args.drop_zero_gain,
+        sample_weight_power=args.sample_weight_power,
     )
 
     print("\n=== RESULTS ===")

@@ -17,7 +17,7 @@ from src.features.cat_seq import (
 )
 
 
-_CACHE_VERSION = "v2"
+_CACHE_VERSION = "v3"
 _SUMMARY_INPUTS = {
     "last_cat_streak_len": "ov_streak", "cat_switch_rate": "ov_sw_rate",
     "c0_eq_c1": "ov_c0_eq_c1", "c1_eq_c2": "ov_c1_eq_c2", "c2_eq_c3": "ov_c2_eq_c3",
@@ -162,6 +162,7 @@ class InFoldBasketSequenceTransformer(_CustomerGroupedTreeFeatures):
             self.basket_table, n_inner_splits=n_inner_splits, seed=seed, cache_dir=cache_dir,
             cache_version=_CACHE_VERSION, n_estimators_override=n_estimators_override,
             cache_options=(include_pass2, include_extra_families),
+            customer_weighted=True,
         )
 
     def _build_features(

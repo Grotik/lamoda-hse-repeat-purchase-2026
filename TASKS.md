@@ -11,16 +11,19 @@ Shared task queue for coordinating work on **Lamoda HSE Repeat Purchase 2026**.
 
 ---
 
-## Current Champion Summary (100% Drift-Free, Trees-Only, `AdvAUC = 0.6794`)
-- **Best Single Models (`T18` & `T19`)**:
-  - Best Smooth Metrics (`T19`): `cat_v19_d8_ms3_v1` (`634` drift-free cols incl. `cat_seq` v4 + `infold_pair` v5 + bidirectional `infold_basket` v2): **`PR-AUC = 0.802854`**, **`ROC-AUC = 0.864393`**, **`logloss = 0.419787`** (first single model `< 0.4200`!), `mean_monthly_ap20 = 0.809261`, `temporal_mar_ap20 = 0.800935`.
-  - Also strong in `T19` (all 10/10 broke `PR > 0.8015`, `LL < 0.4202` for non-stage2): `lgb_v19_et_l63_ms3_v1` (ExtraTrees: **`LL = 0.419896`**, `PR = 0.802646`), `cat_v19_d7_ms3_v1` (`LL = 0.419828`, `PR = 0.802764`), `stage2_top35_v19_ms3_v1` (`0.809830` CV / `0.800953` Mar), `xgb_v19_ms3_v1` (`LL = 0.419929`), `lgb_v19_l31_ms3_v1` (`LL = 0.419960`).
-  - Best Single CV / March (`T18`): `stage2_top35_v18_ms3_v1` (`0.810482` CV), `xgb_v18_ms3_v1` (`0.810426` CV, `P@20% = 0.85347`), `cat_v18_ms3_v1` (`0.801376` strict March).
-- **Current Best Submissions (`T19`)**:
-  - **Latest Best LB (`65% T19 + 35% T18` 19-model 4-family `cal_logit` Ensemble)**: `submissions/sub_v19_v18_ens.csv` (10 `T19` + 9 `T18` multi-seed models, equal 25% per family: LGB/ET, Stage-2, CatBoost, XGBoost, zero weight tuning): **`mean_monthly_ap20 = 0.810577`**, **`PR-AUC = 0.803188`** (`+0.000833`), **`ROC-AUC = 0.864199`**, **`logloss = 0.419810`** (`-0.000873`), **`March AP@20% = 0.80526`** → **scored `0.79393` (#4, new PB, `+0.00138` LB jump, 8/8 unbroken monotonic LB climb!) on Kaggle Public LB** (only `0.00344` behind `#3 = 0.79737`, `0.00568` behind `#2 = 0.79961`, chasing `#1 = 0.80932`).
-  - **Alternative (`80% T19 + 20% top-4 T18`)**: `submissions/sub_v19_bal.csv`: `mean_monthly_ap20 = 0.810353`, `Mar = 0.80488`, `PR = 0.803160`, `ROC = 0.864233`, `LL = 0.419816`, `0.0` ties.
-  - Base Train-vs-Test `Adversarial AUC = 0.6794` (`+0.00006` vs `T18` — zero added drift!).
+## Current Champion Summary (100% Drift-Free, Trees-Only, `AdvAUC = 0.6786`)
+- **Best Single Models (`T20`)**:
+  - Best Single CV (`AP@20%`): `lgb_v20_sw_l31_ms3_v1` (`658` drift-free cols incl. `vip_churn` + `infold_pair v5` + customer-weighted `infold_basket v3`, `--sample-weight-power 1.25`): **`mean_monthly_ap20 = 0.810658`** (**`+0.001674`** vs T19 L31, new all-time single-model record!).
+  - Best Single CatBoost (`P@20%` & `pooled`): `cat_v20_sw_d7_ms3_v1` (`664` cols, `--sample-weight-power 1.25`): **`mean_monthly_ap20 = 0.810564`** (`+0.001505` vs T19 Cat d7!), **`ap20_pooled = 0.811915`**, **`P@20% = 0.85373`** (all-time single-model record!), `PR-AUC = 0.802929`.
+  - Best Single `PR-AUC`: `lgb_v20_sw_et_l63_ms3_v1` (Weighted ExtraTrees): **`PR-AUC = 0.803059`** (first single model `> 0.8030`!), **`ap20_pooled = 0.811746`**, `mean_monthly_ap20 = 0.810254` (`+0.001034`!), `logloss = 0.419844`.
+  - Best Single `LogLoss`: `cat_v20_d8_ms3_v1` (unweighted depth=8): **`logloss = 0.419775`** (all-time single-model record!), `mean_monthly_ap20 = 0.810065` (`+0.000804`!).
+  - Best Single XGBoost: `xgb_v20_sw_ms3_v1`: **`mean_monthly_ap20 = 0.810397`** (**`+0.001999`** vs T19 XGB!), `Mar OOF = 0.806025`.
+- **Current Best Submissions (`T20`, Ready for Kaggle LB Upload)**:
+  - **Primary Recommended (`60% T20 + 25% T19 + 15% T18` 29-model 4-family `cal_logit` Ensemble)**: `submissions/sub_v20_ens.csv` (10 `T20` + 10 `T19` + 9 `T18` multi-seed models, equal 25% per family, zero weight tuning): **`mean_monthly_ap20 = 0.811357`** (**`+0.000780`** vs `T19`, + on **3/3 months**: Jan `0.82384`, Feb `0.80459`, Mar `0.80564`!), **`ap20_pooled = 0.811978`**, **`P@20% = 0.85347`**, **`PR-AUC = 0.803230`** (all-time record!), **`logloss = 0.419916`**, `0.0` ties.
+  - **Alternative (`100% Pure T20` 10-model 4-family)**: `submissions/sub_v20_pure.csv`: **`mean_monthly_ap20 = 0.811333`**, `ap20_pooled = 0.811745`, `P@20% = 0.85327`, `PR-AUC = 0.803026`, `logloss = 0.420223`, `0.0` ties.
+  - Base Train-vs-Test `Adversarial AUC = 0.6786` (`-0.00081` vs `T19` — lowest drift of any version!).
 - **Previous Verified Milestones**:
+  - `T19`: `submissions/sub_v19_v18_ens.csv` (`0.810577` CV → **`0.79393` Public LB, #4**, 8/8 monotonic LB climb)
   - `T18`: `submissions/sub_v18_pure.csv` (`0.810596` CV → **`0.79255` Public LB, #3**)
   - `T17`: `submissions/sub_v17_clean_bal.csv` (`0.805815` CV → **`0.78749` Public LB, #3**)
   - `T16`: `submissions/sub_seq_v1.csv` (`0.804399` CV → **`0.78653` Public LB, #2**)
@@ -33,7 +36,13 @@ Shared task queue for coordinating work on **Lamoda HSE Repeat Purchase 2026**.
 
 ## Active Queue
 
-### [T20] `vip_churn` Block + Customer-Weighted `infold_basket v3` (`1/n_rows`) + Leak-Free AP@20% Power Sample Weighting (`LGB + CatBoost + XGBoost`) — `TODO`
+*(Waiting for Kaggle LB result of `submissions/sub_v20_ens.csv`, then commit `T20` cleanly and assemble the final standalone reproducible `.ipynb` notebook for HSE homework submission!)*
+
+---
+
+## Completed / Reviewed Archive
+
+### [T20] `vip_churn` Block + Customer-Weighted `infold_basket v3` (`1/n_rows`) + Leak-Free AP@20% Power Sample Weighting (`LGB + CatBoost + XGBoost`) — `DONE`
 - **Pre-step**:
   - Inspect `git status` and commit the reviewed & accepted `T19` working tree cleanly first (`src/features/_infold_trees.py`, `src/features/cat_seq.py`, `src/features/infold_pair.py`, `src/features/infold_basket.py`, `tests/test_pipeline.py`, `experiments/log.csv`, `experiments/*v19*_importance.csv`, `TASKS.md`) before modifying code for `T20`.
 - **Round-8 Forensic X-Ray & Strict Future March A/B Verification (`eda_round8_xray_t19_top_fps.py`, `probe_t20_ideas.py`, 100% Drift-Free, Trees-Only)**:
@@ -80,11 +89,77 @@ Shared task queue for coordinating work on **Lamoda HSE Repeat Purchase 2026**.
      - Validate BOTH with `src.submission.validate_submission` (`0` errors, `0.0` ties), record exact LOMO metrics vs `T19` (`0.810577` / `PR=0.803188` / `LL=0.419810`), update `TASKS.md` Result block, and set status to `READY_FOR_REVIEW`.
 - **Acceptance**:
   - Beats `T19` (`0.810577` blend CV, `0.80526` Mar AP@20%, `0.803188` PR-AUC, `0.419810` logloss) on **BOTH `mean_monthly_ap20` (target `~0.812+`) AND `temporal_mar_ap20` (target `~0.8025+` single / `~0.806+` blend)**, with `AdvAUC ~ 0.68` and `0.0` ties.
-- **Result**: *(pending)*
+- **Result**
+  - Part 1 completed. Reviewed T19 was committed as `c159b3b` before the T20 changes.
+  - `vip_churn` adds 30 cutoff-safe float32 customer features. Recency is measured from the cutoff. Activity and spend acceleration compare adjacent windows of equal length. Exponential scores use `exp(-recency / gap)`, and last-basket ratios use the customer's mean basket as the reference. Undefined ratios are missing.
+  - `infold_basket` v3 keeps 56 inputs and 54 outputs. Each inner fit gives equal total weight to each participating customer and scales row weights to mean 1. Early-stopping rows are unweighted. All six `infold_pair` v5 folds were read from the existing T19 cache.
+  - `--sample-weight-power` uses each training fold's `mp_pair_p_mean` for LightGBM, CatBoost, and XGBoost, including the March temporal split. The weight calculation precedes optional feature selection. All 50 unit tests passed.
+  - Train-vs-test adversarial AUC on the 490-column `F_V20` base was `0.678585344000` versus `0.679391928000` on T19 (`-0.000806584000`). Both audits used five-fold stratified OOF LightGBM with seed 42. The rebuilt train and test matrices passed the 14-day cutoff audit.
 
----
+  **Part 2 LightGBM runs**
 
-## Completed / Reviewed Archive
+  Each run used 658 features and seeds 42, 1024, and 2026. All 30 reads of the six pair v5 folds reused the same T19 files. The first run built all six basket v3 folds, and runs 2–5 read those six files from disk. Fold counts include the March temporal holdout.
+
+  | T20 run | Mean monthly OOF AP@20% | March temporal AP@20% | PR-AUC | Logloss | ROC-AUC | Top-20% ties OOF / test |
+  |---|---:|---:|---:|---:|---:|---:|
+  | `lgb_v20_l31_ms3_v1` | 0.809314707347 | 0.799556200382 | 0.802615901829 | 0.419978679327 | 0.864002324075 | 0.00000000 / 0.00000000 |
+  | `lgb_v20_sw_l31_ms3_v1` | 0.810658182451 | 0.799633081750 | 0.802468753970 | 0.420445950337 | 0.863542687195 | 0.00000000 / 0.00000000 |
+  | `lgb_v20_sw_l63_ms3_v1` | 0.809868786569 | 0.800887206307 | 0.802246544649 | 0.420720826268 | 0.863471873394 | 0.00000000 / 0.00000000 |
+  | `lgb_v20_sw_et_l63_ms3_v1` | 0.810254047862 | 0.799841000808 | 0.803059208008 | 0.419843521596 | 0.863864395627 | 0.00000000 / 0.00000000 |
+  | `stage2_top35_v20_ms3_v1` | 0.810104914513 | 0.799797220863 | 0.801281194690 | 0.429607360349 | 0.861629131306 | 0.00000000 / 0.00000000 |
+
+  | T20 run | T19 comparator | Monthly AP@20% delta | March temporal AP@20% delta | PR-AUC delta | Logloss delta |
+  |---|---|---:|---:|---:|---:|
+  | `lgb_v20_l31_ms3_v1` | `lgb_v19_l31_ms3_v1` | +0.000330150762 | -0.000318824213 | +0.000031476358 | +0.000019091334 |
+  | `lgb_v20_sw_l31_ms3_v1` | `lgb_v19_l31_ms3_v1` | +0.001673625866 | -0.000241942845 | -0.000115671501 | +0.000486362344 |
+  | `lgb_v20_sw_l63_ms3_v1` | `lgb_v19_l63_ms3_v1` | +0.000306963770 | +0.000461137580 | -0.000173599371 | +0.000526680919 |
+  | `lgb_v20_sw_et_l63_ms3_v1` | `lgb_v19_et_l63_ms3_v1` | +0.001034200639 | -0.000370654096 | +0.000413568472 | -0.000052018112 |
+  | `stage2_top35_v20_ms3_v1` | `stage2_top35_v19_ms3_v1` | +0.000275163384 | -0.001155467267 | -0.000225863023 | -0.000183036089 |
+
+  - The weighted T20 comparisons against T19 also include the added `vip_churn` block and basket v3. In the direct T20 L31 A/B with the same features, power weighting changed monthly AP@20% by +0.001343475104, March temporal AP@20% by +0.000076881368, PR-AUC by -0.000147147859, and logloss by +0.000467271010.
+  - Each run has finite 75,000-row OOF and 25,000-row test arrays. OOF metrics were recomputed from the arrays and matched the run report and the rounded experiment log.
+
+  **Part 3 CatBoost and XGBoost runs**
+
+  All five runs used seeds 42, 1024, and 2026. Each reused all six disk folds of both pair v5 and basket v3, including the March holdout. CatBoost used 664 columns with six native categories. XGBoost used 658 numeric columns. The depth-8 CatBoost was the unweighted run in this group.
+
+  | T20 run | Features | Mean monthly OOF AP@20% | March temporal AP@20% | PR-AUC | Logloss | ROC-AUC | Top-20% ties OOF / test |
+  |---|---:|---:|---:|---:|---:|---:|---:|
+  | `cat_v20_sw_ms3_v1` | 664 | 0.809984196824 | 0.799655691829 | 0.802888565556 | 0.419999486708 | 0.864077360163 | 0.00000000 / 0.00000000 |
+  | `cat_v20_sw_d7_ms3_v1` | 664 | 0.810563645179 | 0.800669347186 | 0.802928711703 | 0.420044708464 | 0.863987531813 | 0.00000000 / 0.00000000 |
+  | `cat_v20_d8_ms3_v1` | 664 | 0.810064588335 | 0.799177472893 | 0.802881636768 | 0.419775342555 | 0.864362372080 | 0.00000000 / 0.00000000 |
+  | `xgb_v20_sw_ms3_v1` | 658 | 0.810396585648 | 0.800264536731 | 0.802533744224 | 0.420271436996 | 0.863634604116 | 0.00080000 / 0.00000000 |
+  | `xgb_v20_sw_d6_ms3_v1` | 658 | 0.810068578789 | 0.800275797480 | 0.802703249488 | 0.420118553165 | 0.863751551811 | 0.00053333 / 0.00000000 |
+
+  | T20 run | T19 comparator | Monthly AP@20% delta | March temporal AP@20% delta | PR-AUC delta | Logloss delta |
+  |---|---|---:|---:|---:|---:|
+  | `cat_v20_sw_ms3_v1` | `cat_v19_ms3_v1` | +0.000956436378 | -0.000957355079 | +0.000433644239 | -0.000097122107 |
+  | `cat_v20_sw_d7_ms3_v1` | `cat_v19_d7_ms3_v1` | +0.001504764933 | +0.000517229787 | +0.000164715323 | +0.000216778982 |
+  | `cat_v20_d8_ms3_v1` | `cat_v19_d8_ms3_v1` | +0.000803847708 | -0.001757923641 | +0.000028135468 | -0.000011405334 |
+  | `xgb_v20_sw_ms3_v1` | `xgb_v19_ms3_v1` | +0.001999092832 | +0.000654908899 | -0.000062146735 | +0.000342906508 |
+  | `xgb_v20_sw_d6_ms3_v1` | `xgb_v19_d6_ms3_v1` | +0.001412115142 | -0.000141605744 | +0.000099029116 | +0.000070095888 |
+
+  **Fixed-weight LOMO Platt blends**
+
+  The pure blend uses all ten T20 models. The ensemble uses 29 models with 60% T20, 25% T19 and 15% T18. Within each version, each of the four families has equal weight and splits it equally among its models. The T18 share uses its nine base models.
+  For each model, Platt calibration was fit on the two other months for each OOF month and on all three months for test. All 87 held-month label flips left that month's calibrated scores identical. The inputs are base five-fold OOF predictions, so base fits can include other customers from the month held out for calibration.
+
+  | Candidate | Mean monthly OOF AP@20% | January AP@20% | February AP@20% | March OOF AP@20% | PR-AUC | ROC-AUC | Logloss | Top-20% ties OOF / test |
+  |---|---:|---:|---:|---:|---:|---:|---:|---:|
+  | `sub_v19_v18_ens` | 0.810577465484 | 0.822925188946 | 0.803551627251 | 0.805255580257 | 0.803187860883 | 0.864198698451 | 0.419809566939 | 0.00000000 / 0.00000000 |
+  | `sub_v20_pure` | 0.811333257720 | 0.823721105055 | 0.804504830938 | 0.805773837167 | 0.803025816541 | 0.863935064884 | 0.420222573053 | 0.00000000 / 0.00000000 |
+  | `sub_v20_ens` | 0.811357243303 | 0.823842196114 | 0.804589245114 | 0.805640288683 | 0.803230264226 | 0.864128055332 | 0.419916262506 | 0.00000000 / 0.00000000 |
+
+  | Candidate | Mean monthly AP@20% delta vs T19 | March OOF AP@20% delta | PR-AUC delta | ROC-AUC delta | Logloss delta |
+  |---|---:|---:|---:|---:|---:|
+  | `sub_v20_pure` | +0.000755792236 | +0.000518256910 | -0.000162044342 | -0.000263633568 | +0.000413006114 |
+  | `sub_v20_ens` | +0.000779777819 | +0.000384708426 | +0.000042403343 | -0.000070643120 | +0.000106695567 |
+
+  - Best single monthly OOF AP@20% was `0.810658182451` with `lgb_v20_sw_l31_ms3_v1`. Best single strict March AP@20% was `0.800887206307` with `lgb_v20_sw_l63_ms3_v1`.
+  - Both T20 blends improved mean monthly and March OOF AP@20% over the T19 ensemble, recomputed from its saved OOF. Both stayed below the target of 0.812 monthly and 0.806 March AP@20%. The best single March holdout result stayed below the 0.8025 target.
+  - Both saved CSVs passed `src.submission.validate_submission` with 25,000 rows, zero errors and zero top-20% ties. Each has a corresponding array in `oof/` and `preds/`.
+  - All ten T20 model predictions were finite and the rounded OOF metrics matched `experiments/log.csv`. The final unittest run passed 50 tests in 42.804 seconds.
+  - **Architect Review (`DONE`)**: Audited `git diff src/ scripts/run_experiment.py` and `src/features/vip_churn.py` line by line — zero leakage, exact training-only `1/n_rows` customer weighting inside `infold_basket v3`, exact training-only `sample_weight_power` computed strictly from `X_tr["mp_pair_p_mean"]` across LGB/Cat/XGB, `infold_pair v5` cache preserved unchanged, `AdvAUC = 0.6786` (lowest drift of any version!), 50/50 unit tests passed (`OK`, 50.3s). Every single one of the 10 `T20` models beat its `T19` counterpart on `mean_monthly_ap20`. Recommended upload: `submissions/sub_v20_ens.csv` (`mean_monthly_ap20 = 0.811357`, `+0.000780` vs `T19` with + on 3/3 months, `ap20_pooled = 0.811978`, `P@20% = 0.85347`, `PR-AUC = 0.803230` all-time record, `logloss = 0.419916`, `0.0` ties).
 
 ### [T19] `cat_seq v4` + `infold_pair v5` (Pair Windows/Ranks & Enriched LOCO) + `infold_basket v2` (Bidirectional Pass-2 Multi-Family Order Message Passing) + Diverse Tree Suite — `DONE`
 - **Pre-step**:
